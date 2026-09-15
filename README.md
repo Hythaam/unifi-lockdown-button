@@ -1,0 +1,283 @@
+# UniFi Access Lockdown Controller — M5Stack M5UnitPoEP4
+
+A wired button on **G44** puts UniFi Access into lockdown. While the button is
+held, every access policy except the configured lockdown policy has its door /
+door-group resources cleared. When the button is released the originals are
+written back from a snapshot taken at the moment of engagement.
+
+Everything is driven from the USB serial console. Configuration and logs live in
+flash and survive power cycles.
+
+---
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `UniFiLockdown.ino` | `setup()` / `loop()` wiring |
+| `hw_config.h` | **Pin map and build constants — verify this first** |
+| `Logger.{h,cpp}` | Serial mirror + 1 MiB ring buffer in LittleFS |
+| `Config.{h,cpp}` | NVS-backed parameters, validation and metadata |
+| `ButtonInput.{h,cpp}` | Debounced G44 input, NO/NC handling, test override |
+| `StatusLed.{h,cpp}` | Non-blocking blink-pattern player |
+| `Net.{h,cpp}` | PoE Ethernet bring-up, link events, SNTP |
+| `UnifiAccess.{h,cpp}` | UniFi Access developer API client |
+| `Lockdown.{h,cpp}` | Snapshot / clear / restore state machine |
+| `Console.{h,cpp}` | Serial command parser and help output |
+
+---
+
+## Before the first flash — three things to verify
+
+These are the parts I could not confirm against your exact hardware and
+controller. Each is isolated so it is a small edit.
+
+**1. Pin map (`hw_config.h`, VERIFY block).** The status-LED pin, the Ethernet
+PHY type and the RMII pins are placeholders. Check them against the M5Stack
+schematic for your board revision. If the unit fronts the PHY over SPI instead
+of RMII, set `ETH_IFACE_MODE` to `ETH_IFACE_SPI` and fill in the SPI pins. The
+button pin (G44) is per your requirement and needs no change.
+
+**2. UniFi Access data model.** In UniFi Access an *access policy* carries a
+`resources` array — the doors and door groups it applies to — and policies are
+assigned to users and user groups. So "remove all policies from all doors" is
+implemented as "clear each policy's `resources` array", and restore writes those
+arrays back. That preserves the policies themselves, their names and their
+schedules; only the door bindings move. If your controller models this
+differently, `UnifiAccess.cpp` is the only file that needs to change.
+
+**3. API endpoints.** The client uses
+`GET /api/v1/developer/access_policies` and
+`PUT /api/v1/developer/access_policies/{id}` on port 12445. Confirm these
+against the API docs for your controller version before trusting the device with
+a live door. Run `test_lockdown_set` on a lab controller first.
+
+---
+
+## Board and library setup (Arduino IDE)
+
+1. **Boards Manager** — install *esp32 by Espressif Systems*, **v3.1.0 or
+   newer** (ESP32-P4 support and the `ETH.h` / `Network.h` APIs used here).
+2. **Board** — select the M5Stack PoE P4 / generic ESP32-P4 entry.
+3. **Library Manager** — install **ArduinoJson v7.x** (Benoit Blanchon). No
+   other third-party libraries are needed; `LittleFS`, `Preferences`, `ETH`,
+   `HTTPClient` and `NetworkClientSecure` all ship with the core.
+4. **Partition scheme** — pick one with a filesystem partition of **at least
+   2 MB**. The log ring alone is 1 MiB and is pre-allocated on first boot; the
+   policy snapshot needs room alongside it. If the filesystem is too small the
+   device still runs, but logs will not persist and it says so on the console.
+5. **USB CDC On Boot** — enable it, so the console appears on the native USB
+   port and the device can tell when a terminal opens the port.
+
+First boot writes the 1 MiB ring file; expect a few seconds of silence with a
+`[log] initialising 1 MiB log ring` notice on the serial port.
+
+---
+
+## Wiring the button
+
+G44 is configured `INPUT_PULLUP`, so wire the contact between **G44 and GND**.
+
+- `config set button no` — normally open. Idle reads HIGH, pressing shorts to
+  GND. This is the default.
+- `config set button nc` — normally closed. Idle reads LOW, pressing opens the
+  circuit. Use this if you want a cut wire to trigger a lockdown rather than go
+  unnoticed.
+
+Debounce is 50 ms (`BUTTON_DEBOUNCE_MS`).
+
+---
+
+## Configuration
+
+Over the serial console:
+
+```
+config set unifi_ip 192.0.2.10
+config set unifi_api_key <token from the UniFi Access console>
+config set lockdown_access_policy_id 6b1f2c40-0e4a-4a11-9d0e-2f7a9c5b1234
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `button` | `no` (normally open, default) or `nc` (normally closed) |
+| `unifi_ip` | Controller IPv4 address |
+| `unifi_hostname` | Controller DNS name |
+| `unifi_use_hostname` | `true` to address by hostname, `false` (default) to use the IP |
+| `unifi_api_key` | UniFi Access API token |
+| `lockdown_access_policy_id` | Policy left in force during a lockdown |
+
+Required set: `unifi_api_key`, `lockdown_access_policy_id`, and **either**
+`unifi_ip` **or** `unifi_hostname` depending on `unifi_use_hostname`. `button`
+and `unifi_use_hostname` have defaults and are never "missing".
+
+Until the required set is populated the device stays idle — it will not touch
+the controller even if the button is pressed — and the LED runs the
+unconfigured pattern.
+
+`unifi_api_key` is marked secret. `config get unifi_api_key` reports
+`<set, N characters, hidden>` and never the value; the token is likewise never
+written to the log or echoed in an error. It is stored in NVS, which is **not
+encrypted by default** — enable NVS encryption / flash encryption if the device
+sits somewhere physically accessible.
+
+---
+
+## Console commands
+
+| Command | Behaviour |
+| --- | --- |
+| `help`, `?` | Status + command list + parameter summary + whether config is complete |
+| `status` | Status block only |
+| `getlogs` | Streams the ring buffer, oldest line first |
+| `clearlogs` | Erases the ring |
+| `config get` | Every parameter: description, sample, current value, required-ness |
+| `config get <parameter>` | One parameter |
+| `config set <parameter> <value>` | Validates, stores, then prints the same block a `get` would |
+| `test_lockdown_set` | Simulates the button being **pressed** |
+| `test_lockdown_lift` | Simulates the button being **released** |
+| `test_lockdown_clear` | Drops the simulation, follows G44 again |
+
+`config set` with no parameter, or a parameter with no value, returns an error
+followed by the help dialog. Unknown parameters and unknown commands do the
+same.
+
+The help dialog is also sent automatically when a terminal opens the serial
+port. On native USB CDC this fires each time a client connects; on a plain UART
+there is no connect signal, so it is sent once at boot.
+
+**`test_lockdown_clear` is not in your original list.** Without it the device
+stays stuck on the simulated state after a test, ignoring the real button, so I
+added it as the way back. Drop it from `Console.cpp` if you would rather a
+reboot be the only exit.
+
+---
+
+## LED patterns
+
+| Situation | Pattern |
+| --- | --- |
+| Configured and active | 0.5 s on, 3 s off |
+| Configuration incomplete | 0.25 s on, 0.25 s off, 0.25 s on, 1 s off |
+
+The pattern player in `StatusLed.cpp` takes an arbitrary list of on/off steps,
+so adding a third pattern (a fast error blink, say) is a two-line change. I left
+only the two you specified wired up.
+
+---
+
+## What happens on a press
+
+1. `GET /access_policies`, filtered down to `id`, `name`, `schedule_id` and
+   `resources` so a controller with many policies does not exhaust RAM.
+2. **Safety check** — if `lockdown_access_policy_id` is not among the returned
+   policies, nothing is cleared. A typo there would otherwise strip every policy
+   and leave nobody with door access. The failure is logged and retried.
+3. The full policy list is written to `/policies.json` (via a temp file and
+   rename, so a power cut cannot leave a half-written snapshot).
+4. Each policy except the lockdown policy is `PUT` back with an empty
+   `resources` array.
+
+On release, the snapshot is read back, each policy is `PUT` with its original
+`resources`, and the snapshot file is deleted.
+
+**The snapshot file is the source of truth for "this device has modified the
+controller".** It persists across reboots, so:
+
+- Power loss mid-lockdown, then reboot with the button still held → the snapshot
+  is reused, not overwritten, and the clearing pass is re-run.
+- Power loss mid-lockdown, then reboot with the button released → the policies
+  are restored automatically once the link is up.
+- A failed API call part-way through a transition leaves the snapshot in place
+  and retries with backoff (5 s, 10 s, 30 s, then 60 s), so a controller reboot
+  or a flapping link does not strand the doors.
+
+`status` reports `PARTIAL` while a transition is incomplete. If the snapshot
+itself ever becomes unreadable the device refuses to delete it and says so — the
+policies then have to be restored by hand from `/policies.json`.
+
+---
+
+## Logging
+
+Every line goes to the serial port and into the flash ring. Lines carry a boot
+counter plus uptime until SNTP sets the clock, then a UTC timestamp — so a
+dumped log tells you which power cycle a line came from.
+
+Logged events: button edges (hardware and simulated), link up/down and DHCP
+lease, every configuration change (parameter name only, for secrets), every
+lockdown transition with policy counts, and every API failure with the HTTP
+status.
+
+Writes are staged in a 4 KB RAM buffer and flushed every 5 seconds or when the
+buffer is half full, which keeps flash wear down; `getlogs` flushes first, so it
+always shows everything. At most ~5 seconds of log is lost in a hard crash.
+
+---
+
+## Hardening notes
+
+- **TLS is not verified.** UniFi controllers present a self-signed certificate,
+  so `NetworkClientSecure::setInsecure()` is used. On a flat VLAN shared with
+  the controller that is a reasonable trade; if this crosses any untrusted
+  segment, pin the controller CA with `client.setCACert()` instead and add a
+  parameter to carry it.
+- **Least privilege.** Scope the API token to access-policy read/write if your
+  controller version supports scoped tokens.
+- **Blocking HTTP.** API calls block `loop()` for up to 15 s each. The LED
+  pattern and the console pause during a transition. With a handful of policies
+  this is not noticeable; with hundreds it will be, and the transition would
+  want to move to a task on the second core.
+- No PHI or PII is stored on the device. The snapshot holds policy IDs, policy
+  names and door/door-group IDs only — no user records. If your policy names
+  embed personal information, treat `/policies.json` and the log ring as
+  sensitive.
+
+---
+
+# Initial Prompt for Claude
+
+I'm programming an M5Stack M5UnitPoEP4 using the Arduino IDE. I want it to manage a UniFi Access policy at the press of a button. Here's a more specific requirement list:
+
+## Functionality:
+
+The button status, ethernet connection changes, and configuration changes should be logged on the serial port (as well as memory).
+Logs and configuration should be in persistant memory, so they last between power cycles.
+A `test_lockdown_set` message should simulate the button being pressed
+A `test_lockdown_lift` message should simulate the button being released
+The button will be connected via the G44 input.
+When the device is active (and configured), a light should blink in a pattern: .5s on, 3s off
+If not all required configuration parameters have been set, a light should blink in a pattern: .25s on, .25s off, .25s on, 1s off.
+If not all required configuration parameters have been set, the device will wait until they have been set to activate.
+
+## Button Behavior
+
+When the button is pressed:
+The current access policies of all doors/door groups are fetched and stored in memory
+All current access policies except the configured `lockdown_access_policy_id` are removed from all doors/door groups
+
+When the button is released:
+The stored access policies are restored from memory and written to the appropriate doors/door groups
+
+## Serial Port Interaction
+
+A `getlogs` message should return a 1mb log stream. (logs should roll off when the size limit is reached)
+A `help` message returns a list of commands and subcommands with descriptions. It should also inform the user whether the device has been appropriately configured
+When a client connects to the serial port, the help dialog should automatically be sent
+
+## Configuration
+
+Configuration commands should be allowed to be sent over the serial port with this structure: `config set <parameter> <value>` or `config get <parameter>`
+Calling `config get <parameter>` should return the value of the parameter, along with a description of what it does and a sample value.
+Calling `config get` without a parameter should return the information for all parameters.
+Calling `config set <parameter>` without a value, or calling `config set` without a parameter should return an error and the help dialog.
+Calling `config set <parameter> <value>` should set the value then return the same information as a get on that parameter.
+
+Available configuration parameters:
+
+`button`: can be set to `nc` to assume the button is normally closed, or `no` to assume it's normally open
+`unifi_ip`: the IP address to use for the unifi API calls
+`unifi_hostname`: the hostname to use for the unifi API calls
+`unifi_use_hostname`: set to `true` to use the hostname for the API calls. Otherwise the device will use the IP address.
+`unifi_api_key`: The API key to authenticate on the UniFi Access API
+`lockdown_access_policy_id`: the access policy ID to be set when the button is pressed

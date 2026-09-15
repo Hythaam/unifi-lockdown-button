@@ -1,0 +1,80 @@
+// hw_config.h - build-time hardware and storage constants.
+//
+// !!! VERIFY BLOCK !!!
+// Everything between the VERIFY markers depends on the exact revision of the
+// M5Stack M5UnitPoEP4 you have in hand. Check the schematic / M5Stack board
+// package before the first flash. The rest of the firmware does not care what
+// these values are, so fixing them is a one-file change.
+
+#pragma once
+
+#include <Arduino.h>
+
+#define FW_NAME "UniFi Access Lockdown Controller"
+#define FW_VERSION "1.0.0"
+
+// ---------------------------------------------------------------- VERIFY ----
+
+// Lockdown button. Wired to G44 per the requirement. Uses the internal pull-up,
+// so the other side of the contact goes to GND.
+#define PIN_BUTTON 44
+
+// Status LED. The PoE P4 carries an addressable RGB LED; set STATUS_LED_MODE to
+// STATUS_LED_GPIO instead if you wire a plain LED to a spare pin.
+#define STATUS_LED_GPIO 0
+#define STATUS_LED_RGB 1
+#define STATUS_LED_MODE STATUS_LED_RGB
+#define PIN_STATUS_LED 45
+#define STATUS_LED_ACTIVE_HIGH 1  // only used when STATUS_LED_MODE == STATUS_LED_GPIO
+#define STATUS_LED_RGB_R 0        // colour used when STATUS_LED_MODE == STATUS_LED_RGB
+#define STATUS_LED_RGB_G 40
+#define STATUS_LED_RGB_B 0
+
+// Ethernet. The ESP32-P4 has a built-in EMAC, so RMII is the expected path.
+// Switch to ETH_IFACE_SPI if your unit fronts the PHY over SPI (W5500 etc.).
+#define ETH_IFACE_RMII 0
+#define ETH_IFACE_SPI 1
+#define ETH_IFACE_MODE ETH_IFACE_RMII
+
+#if ETH_IFACE_MODE == ETH_IFACE_RMII
+#define ETH_PHY_KIND ETH_PHY_IP101
+#define ETH_PHY_ADDRESS 1
+#define ETH_PIN_MDC 31
+#define ETH_PIN_MDIO 52
+#define ETH_PIN_POWER 51
+#define ETH_CLOCK_MODE ETH_CLOCK_GPIO0_IN
+#else
+#define ETH_PHY_KIND ETH_PHY_W5500
+#define ETH_PHY_ADDRESS 1
+#define ETH_PIN_SPI_SCK 12
+#define ETH_PIN_SPI_MISO 13
+#define ETH_PIN_SPI_MOSI 11
+#define ETH_PIN_SPI_CS 10
+#define ETH_PIN_SPI_IRQ 14
+#define ETH_PIN_SPI_RST 9
+#define ETH_SPI_FREQ_MHZ 20
+#endif
+
+// ------------------------------------------------------------ END VERIFY ----
+
+// UniFi Access developer API listens on 12445 by default.
+#define UNIFI_API_PORT 12445
+#define UNIFI_API_BASE_PATH "/api/v1/developer"
+#define UNIFI_HTTP_TIMEOUT_MS 15000
+
+// Persistent log ring buffer, held in LittleFS. Requires a filesystem
+// partition of at least 2 MB (see README).
+#define LOG_CAPACITY_BYTES (1024UL * 1024UL)
+#define LOG_FILE_PATH "/log.ring"
+#define SNAPSHOT_PATH "/policies.json"
+#define SNAPSHOT_TMP_PATH "/policies.tmp"
+
+// Blink patterns, in milliseconds.
+#define BLINK_ACTIVE_ON 500
+#define BLINK_ACTIVE_OFF 3000
+#define BLINK_UNCONFIGURED_ON 250
+#define BLINK_UNCONFIGURED_OFF_SHORT 250
+#define BLINK_UNCONFIGURED_OFF_LONG 1000
+
+#define BUTTON_DEBOUNCE_MS 50
+#define SERIAL_BAUD 115200
