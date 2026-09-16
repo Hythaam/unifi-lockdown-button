@@ -28,7 +28,7 @@ bool g_configStateKnown = false;
 void setup() {
   Serial.begin(SERIAL_BAUD);
 
-  // LittleFS holds both the log ring and the policy snapshot; format on first
+  // LittleFS holds both the log files and the policy snapshot; format on first
   // boot so a fresh board comes up usable.
   bool fsOk = LittleFS.begin(true);
 

@@ -217,8 +217,9 @@ void consolePrintHelp(Print &out) {
   out.println(F("  status                          Show current device status only."));
   out.println(F("  policies                        List controller access policies: id, name, door bindings, exempt flag."));
   out.println(F("  getlogs                         Stream the persistent log, oldest line first."));
-  out.println(F("                                  The ring holds 1 MiB; older lines roll off."));
-  out.println(F("  clearlogs                       Erase the persistent log ring."));
+  out.println(F("                                  Rotating files under /logs, 1 MiB total;"));
+  out.println(F("                                  the oldest file rolls off."));
+  out.println(F("  clearlogs                       Delete every retained log file under /logs."));
   out.println(F("  config get                      Show every parameter with its description,"));
   out.println(F("                                  sample value and current value."));
   out.println(F("  config get <parameter>          Show one parameter."));
