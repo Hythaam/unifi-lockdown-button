@@ -130,6 +130,33 @@ void dispatch(const String &line, Print &out) {
     out.println(F("OK: log cleared."));
   } else if (lower == "config") {
     handleConfig(args, out);
+  } else if (lower == "policies") {
+    if (!configIsComplete()) {
+      out.printf("ERROR: configuration incomplete (missing: %s)\r\n",
+                 configMissingSummary().c_str());
+      return;
+    }
+    if (!netIsUp()) {
+      out.printf("ERROR: ethernet is %s\r\n", netStatusLine().c_str());
+      return;
+    }
+    JsonDocument doc;
+    UnifiCallResult r = unifiFetchPolicies(doc);
+    if (!r.ok) {
+      out.printf("ERROR: %s\r\n", r.message.c_str());
+      return;
+    }
+    out.println(F("Access policies on the controller (copy IDs verbatim):"));
+    for (JsonObjectConst policy : doc["data"].as<JsonArrayConst>()) {
+      const char *id = policy["id"] | "";
+      const char *name = policy["name"] | "<unnamed>";
+      size_t doors = policy["resources"].as<JsonArrayConst>().size();
+      out.printf("  %s  %-34s %2u door bindings  %s\r\n", id, name,
+                 static_cast<unsigned>(doors),
+                 lockdownIsExempt(id) ? "[EXEMPT - survives lockdown]"
+                                      : "[cleared during lockdown]");
+    }
+    out.println(F("Set exemptions with: config set lockdown_exempt_policy_ids <id>,<id>,..."));
   } else if (lower == "test_lockdown_set") {
     buttonSetOverride(true);
     out.println(F("OK: simulating button PRESSED. Lockdown will engage on the next tick."));
@@ -188,6 +215,7 @@ void consolePrintHelp(Print &out) {
   out.println(F("COMMANDS"));
   out.println(F("  help                            Show this message plus current device status."));
   out.println(F("  status                          Show current device status only."));
+  out.println(F("  policies                        List controller access policies: id, name, door bindings, exempt flag."));
   out.println(F("  getlogs                         Stream the persistent log, oldest line first."));
   out.println(F("                                  The ring holds 1 MiB; older lines roll off."));
   out.println(F("  clearlogs                       Erase the persistent log ring."));

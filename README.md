@@ -1,7 +1,7 @@
 # UniFi Access Lockdown Controller — M5Stack M5UnitPoEP4
 
 A wired button on **G44** puts UniFi Access into lockdown. While the button is
-held, every access policy except the configured lockdown policy has its door /
+held, every access policy except the configured exempt policies has its door /
 door-group resources cleared. When the button is released the originals are
 written back from a snapshot taken at the moment of engagement.
 
@@ -38,11 +38,18 @@ folder, so the sketch file is `UniFiLockdownFirmware.ino`, not
 These are the parts I could not confirm against your exact hardware and
 controller. Each is isolated so it is a small edit.
 
-**1. Pin map (`hw_config.h`, VERIFY block).** The status-LED pin, the Ethernet
-PHY type and the RMII pins are placeholders. Check them against the M5Stack
-schematic for your board revision. If the unit fronts the PHY over SPI instead
-of RMII, set `ETH_IFACE_MODE` to `ETH_IFACE_SPI` and fill in the SPI pins. The
-button pin (G44) is per your requirement and needs no change.
+**1. Pin map (`hw_config.h`, VERIFY block).** Set from M5Stack's published Unit
+PoE-P4 pin map, but not yet confirmed on hardware. Check against the schematic
+for your board revision. If the unit fronts the PHY over SPI instead of RMII,
+set `ETH_IFACE_MODE` to `ETH_IFACE_SPI` and fill in the SPI pins. The button pin
+(G44) is per your requirement and needs no change.
+
+- **Status LED** is driven as a plain GPIO on **G15** (the green channel of the
+  onboard RGB LED, which is three discrete GPIOs — G15 green, G16 blue, G17 red
+  — not an addressable part). G45 is the onboard *user button*, so nothing
+  drives it. If the LED reads inverted, set `STATUS_LED_ACTIVE_HIGH` to 0.
+- **PHY address** is `ETH_PHY_ADDR_AUTO`, so the strap address is discovered by
+  scanning the MDIO bus rather than assumed.
 
 `ETH_CLOCK_MODE` is already fixed to `EMAC_CLK_EXT_IN` for this reason: on
 ESP32-P4, `eth_clock_mode_t` is `emac_rmii_clock_mode_t` from the IDF, a
@@ -177,7 +184,7 @@ Over the serial console:
 ```
 config set unifi_ip 192.0.2.10
 config set unifi_api_key <token from the UniFi Access console>
-config set lockdown_access_policy_id 6b1f2c40-0e4a-4a11-9d0e-2f7a9c5b1234
+config set lockdown_exempt_policy_ids 6b1f2c40-0e4a-4a11-9d0e-2f7a9c5b1234,9c0d11a2-3e55-4f00-8a21-77b1c2d3e4f5
 ```
 
 | Parameter | Meaning |
@@ -187,9 +194,20 @@ config set lockdown_access_policy_id 6b1f2c40-0e4a-4a11-9d0e-2f7a9c5b1234
 | `unifi_hostname` | Controller DNS name |
 | `unifi_use_hostname` | `true` to address by hostname, `false` (default) to use the IP |
 | `unifi_api_key` | UniFi Access API token |
-| `lockdown_access_policy_id` | Policy left in force during a lockdown |
+| `lockdown_exempt_policy_ids` | Comma-separated policies left in force during a lockdown |
 
-Required set: `unifi_api_key`, `lockdown_access_policy_id`, and **either**
+Every policy that is *not* on the exempt list is cleared, so the list must name
+each policy that has to keep working during a lockdown — typically the security
+team's policy and an admin policy. Two things to check before go-live:
+
+- **Schedules ride along.** An exempt policy still grants only what its own
+  schedule allows. If the security team's policy is not on an *Always* schedule,
+  a 2 AM lockdown locks them out too.
+- **Built-in policies.** If the controller refuses API edits to a built-in
+  policy that is not exempt, engage fails partway and sits in `PARTIAL`. The fix
+  is to add that policy's ID to the exempt list.
+
+Required set: `unifi_api_key`, `lockdown_exempt_policy_ids`, and **either**
 `unifi_ip` **or** `unifi_hostname` depending on `unifi_use_hostname`. `button`
 and `unifi_use_hostname` have defaults and are never "missing".
 
@@ -211,6 +229,7 @@ sits somewhere physically accessible.
 | --- | --- |
 | `help`, `?` | Status + command list + parameter summary + whether config is complete |
 | `status` | Status block only |
+| `policies` | Lists every controller access policy: ID, name, door-binding count, and whether it is exempt |
 | `getlogs` | Streams every retained log file, oldest line first |
 | `clearlogs` | Deletes every retained log file |
 | `config get` | Every parameter: description, sample, current value, required-ness |
@@ -252,12 +271,13 @@ only the two you specified wired up.
 
 1. `GET /access_policies`, filtered down to `id`, `name`, `schedule_id` and
    `resources` so a controller with many policies does not exhaust RAM.
-2. **Safety check** — if `lockdown_access_policy_id` is not among the returned
-   policies, nothing is cleared. A typo there would otherwise strip every policy
-   and leave nobody with door access. The failure is logged and retried.
+2. **Safety check** — every ID in `lockdown_exempt_policy_ids` must be among the
+   returned policies, and the list must name at least one. Otherwise nothing is
+   cleared: a typo there would strip a policy meant to survive and leave nobody
+   with door access. The failure is logged and retried.
 3. The full policy list is written to `/policies.json` (via a temp file and
    rename, so a power cut cannot leave a half-written snapshot).
-4. Each policy except the lockdown policy is `PUT` back with an empty
+4. Each policy except the exempt ones is `PUT` back with an empty
    `resources` array.
 
 On release, the snapshot is read back, each policy is `PUT` with its original
@@ -273,6 +293,9 @@ controller".** It persists across reboots, so:
 - A failed API call part-way through a transition leaves the snapshot in place
   and retries with backoff (5 s, 10 s, 30 s, then 60 s), so a controller reboot
   or a flapping link does not strand the doors.
+- Releasing the button restores whenever *any* snapshot exists, even if the
+  clearing pass never finished. A half-engaged lockdown is always rolled back
+  rather than left with some policies cleared.
 
 `status` reports `PARTIAL` while a transition is incomplete. If the snapshot
 itself ever becomes unreadable the device refuses to delete it and says so — the

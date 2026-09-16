@@ -19,12 +19,14 @@
 // so the other side of the contact goes to GND.
 #define PIN_BUTTON 44
 
-// Status LED. The PoE P4 carries an addressable RGB LED; set STATUS_LED_MODE to
-// STATUS_LED_GPIO instead if you wire a plain LED to a spare pin.
+// Status LED. Per M5Stack's published Unit PoE-P4 pin map the onboard RGB LED
+// is three plain GPIOs - G15 green, G16 blue, G17 red - not an addressable
+// part, and G45 is the onboard user button. We drive the green channel. Flip
+// STATUS_LED_ACTIVE_HIGH to 0 if it reads inverted on your unit.
 #define STATUS_LED_GPIO 0
 #define STATUS_LED_RGB 1
-#define STATUS_LED_MODE STATUS_LED_RGB
-#define PIN_STATUS_LED 45
+#define STATUS_LED_MODE STATUS_LED_GPIO
+#define PIN_STATUS_LED 15
 #define STATUS_LED_ACTIVE_HIGH 1  // only used when STATUS_LED_MODE == STATUS_LED_GPIO
 #define STATUS_LED_RGB_R 0        // colour used when STATUS_LED_MODE == STATUS_LED_RGB
 #define STATUS_LED_RGB_G 40
@@ -38,7 +40,9 @@
 
 #if ETH_IFACE_MODE == ETH_IFACE_RMII
 #define ETH_PHY_KIND ETH_PHY_IP101
-#define ETH_PHY_ADDRESS 1
+// Auto-detect: the strap address on this unit is unverified, and a scan of the
+// MDIO bus finds it either way.
+#define ETH_PHY_ADDRESS ETH_PHY_ADDR_AUTO
 #define ETH_PIN_MDC 31
 #define ETH_PIN_MDIO 52
 #define ETH_PIN_POWER 51

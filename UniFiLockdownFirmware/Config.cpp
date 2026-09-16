@@ -41,11 +41,15 @@ const ParamDef kParams[PARAM_COUNT] = {
      "<48-character token from the UniFi Access console>", "", PT_STRING,
      nullptr, true},
 
-    {"lockdown_access_policy_id", "ld_policy",
-     "ID of the access policy that stays in force during a lockdown. Every "
+    {"lockdown_exempt_policy_ids", "ld_policy",
+     "Comma-separated IDs of the access policies that stay in force during a "
+     "lockdown, e.g. the security team policy and the admin policy. Every "
      "other policy has its door / door-group resources cleared while the "
-     "button is held, and restored when it is released.",
-     "6b1f2c40-0e4a-4a11-9d0e-2f7a9c5b1234", "", PT_STRING, nullptr, false},
+     "button is held, and restored when it is released. Each listed policy "
+     "should use an Always schedule, or its holders lose access outside that "
+     "schedule during a lockdown.",
+     "6b1f2c40-0e4a-4a11-9d0e-2f7a9c5b1234,9c0d11a2-3e55-4f00-8a21-77b1c2d3e4f5",
+     "", PT_STRING, nullptr, false},
 };
 
 bool parseBool(const String &raw, bool &out) {
@@ -172,7 +176,7 @@ bool configSet(ParamId id, const String &value, String &error) {
 bool configIsRequired(ParamId id) {
   switch (id) {
     case PARAM_UNIFI_API_KEY:
-    case PARAM_LOCKDOWN_POLICY_ID:
+    case PARAM_LOCKDOWN_EXEMPT_POLICY_IDS:
       return true;
     case PARAM_UNIFI_HOSTNAME:
       return configGetBool(PARAM_UNIFI_USE_HOSTNAME);

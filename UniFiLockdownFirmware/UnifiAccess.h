@@ -7,7 +7,7 @@
 // An access policy's `resources` array is the set of doors and door groups the
 // policy applies to. Clearing it removes that policy from every door and door
 // group without deleting the policy itself, which is what the lockdown button
-// does to every policy except the configured lockdown policy.
+// does to every policy except the configured exempt policies.
 
 #pragma once
 

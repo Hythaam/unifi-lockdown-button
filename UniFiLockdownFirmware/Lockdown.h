@@ -19,6 +19,10 @@ enum LockdownState {
 void lockdownBegin();
 void lockdownTick();
 
+// Whether this policy id is on the configured exempt list, i.e. it keeps its
+// doors during a lockdown.
+bool lockdownIsExempt(const char *policyId);
+
 LockdownState lockdownCurrentState();
 const char *lockdownStateName();
 String lockdownLastError();

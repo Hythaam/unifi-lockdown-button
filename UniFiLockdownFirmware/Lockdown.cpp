@@ -53,7 +53,7 @@ bool writeSnapshot(JsonDocument &policies) {
   JsonDocument out;
   out["saved_at_epoch"] = static_cast<uint32_t>(time(nullptr));
   out["saved_at_boot"] = logBootId();
-  out["lockdown_policy_id"] = configGet(PARAM_LOCKDOWN_POLICY_ID);
+  out["exempt_policy_ids"] = configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
   out["policies"] = policies["data"];
 
   File f = LittleFS.open(SNAPSHOT_TMP_PATH, "w", true);
@@ -91,18 +91,59 @@ bool readSnapshot(JsonDocument &doc) {
   return doc["policies"].is<JsonArray>();
 }
 
-// Confirms the configured lockdown policy is actually present before we clear
-// anything. Without this check a typo in lockdown_access_policy_id would strip
-// every policy and leave nobody with door access.
-bool lockdownPolicyPresent(JsonArrayConst policies, const String &lockdownId) {
-  for (JsonObjectConst policy : policies) {
-    if (lockdownId == (policy["id"] | "")) return true;
+// Walks a comma-separated list, trimming each entry. False once exhausted.
+bool nextCsvId(const String &csv, int &cursor, String &out) {
+  if (cursor > static_cast<int>(csv.length())) return false;
+  int comma = csv.indexOf(',', cursor);
+  out = comma < 0 ? csv.substring(cursor) : csv.substring(cursor, comma);
+  out.trim();
+  cursor = comma < 0 ? static_cast<int>(csv.length()) + 1 : comma + 1;
+  return true;
+}
+
+bool idInList(const String &csv, const char *id) {
+  if (!id || !*id) return false;
+  int cursor = 0;
+  String item;
+  while (nextCsvId(csv, cursor, item)) {
+    if (item.length() && item == id) return true;
   }
   return false;
 }
 
+// Confirms every configured exempt policy is actually present before we clear
+// anything. Without this check a typo in lockdown_exempt_policy_ids would strip
+// a policy that was meant to survive - the security team's, say - and leave
+// nobody able to open a door. A list that parses to no ids at all is rejected
+// for the same reason.
+bool exemptListUsable(JsonArrayConst policies, const String &csv, String &why) {
+  int cursor = 0;
+  String item;
+  uint32_t seen = 0;
+  while (nextCsvId(csv, cursor, item)) {
+    if (!item.length()) continue;
+    seen++;
+    bool found = false;
+    for (JsonObjectConst policy : policies) {
+      if (item == (policy["id"] | "")) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      why = String("exempt policy id '") + item + "' was not found on the controller";
+      return false;
+    }
+  }
+  if (!seen) {
+    why = "lockdown_exempt_policy_ids contains no policy ids";
+    return false;
+  }
+  return true;
+}
+
 bool engage() {
-  String lockdownId = configGet(PARAM_LOCKDOWN_POLICY_ID);
+  String exemptIds = configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
 
   if (!snapshotExists()) {
     JsonDocument fetched;
@@ -113,9 +154,9 @@ bool engage() {
     }
 
     JsonArrayConst policies = fetched["data"].as<JsonArrayConst>();
-    if (!lockdownPolicyPresent(policies, lockdownId)) {
-      fail(String("lockdown_access_policy_id '") + lockdownId +
-           "' was not found on the controller; refusing to clear any policy");
+    String why;
+    if (!exemptListUsable(policies, exemptIds, why)) {
+      fail(why + "; refusing to clear any policy");
       return false;
     }
     if (!writeSnapshot(fetched)) {
@@ -136,7 +177,7 @@ bool engage() {
   uint32_t skipped = 0;
   for (JsonObjectConst policy : snapshot["policies"].as<JsonArrayConst>()) {
     const char *id = policy["id"] | "";
-    if (lockdownId == id) {
+    if (idInList(exemptIds, id)) {
       skipped++;
       continue;
     }
@@ -153,7 +194,7 @@ bool engage() {
 
   setFullyEngaged(true);
   LOGI(kTag, "LOCKDOWN ENGAGED - cleared door/door-group resources on %lu policies, "
-             "left %lu lockdown policy untouched",
+             "left %lu exempt policies untouched",
        static_cast<unsigned long>(cleared), static_cast<unsigned long>(skipped));
   return true;
 }
@@ -171,15 +212,17 @@ bool restore() {
     return false;
   }
 
-  // Prefer the ID recorded when the snapshot was taken; if it was changed
-  // since, the policy that was skipped then is still the one to skip now.
-  const char *snapshotLockdownId = snapshot["lockdown_policy_id"] | "";
-  String lockdownId = strlen(snapshotLockdownId) ? String(snapshotLockdownId)
-                                                 : configGet(PARAM_LOCKDOWN_POLICY_ID);
+  // Prefer the list recorded when the snapshot was taken; if the config was
+  // changed since, the policies skipped then are still the ones to skip now.
+  const char *snapExempt = snapshot["exempt_policy_ids"] | "";
+  // A snapshot left on flash by pre-exempt-list firmware names one policy.
+  if (!*snapExempt) snapExempt = snapshot["lockdown_policy_id"] | "";
+  String exemptIds = strlen(snapExempt) ? String(snapExempt)
+                                        : configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
   uint32_t restored = 0;
   for (JsonObjectConst policy : snapshot["policies"].as<JsonArrayConst>()) {
     const char *id = policy["id"] | "";
-    if (lockdownId == id) continue;
+    if (idInList(exemptIds, id)) continue;
     JsonArrayConst resources = policy["resources"].as<JsonArrayConst>();
     UnifiCallResult putResult = unifiPutPolicyResources(policy, resources);
     if (!putResult.ok) {
@@ -217,8 +260,12 @@ void lockdownBegin() {
 
 void lockdownTick() {
   bool desired = buttonEngaged();
-  bool applied = snapshotExists() && g_fullyEngaged;
-  if (desired == applied) {
+  // Lockdown wanted: settled only once the clearing pass has finished. Normal
+  // wanted: settled only once no snapshot remains, so a PARTIAL engage (some
+  // policies cleared, then a failure) is still rolled back on release instead
+  // of stranding those policies with their doors cleared.
+  bool settled = desired ? (snapshotExists() && g_fullyEngaged) : !snapshotExists();
+  if (settled) {
     if (g_attempts) {
       g_attempts = 0;
       g_lastError = "";
@@ -253,6 +300,10 @@ void lockdownTick() {
     g_attempts = 0;
     g_lastError = "";
   }
+}
+
+bool lockdownIsExempt(const char *policyId) {
+  return idInList(configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS), policyId);
 }
 
 LockdownState lockdownCurrentState() {
