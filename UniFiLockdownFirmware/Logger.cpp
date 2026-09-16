@@ -9,21 +9,23 @@
 
 namespace {
 
-// File layout: [16 byte header][LOG_CAPACITY_BYTES of ring data]
-constexpr uint32_t kMagic = 0x31474C52;  // "RLG1"
-constexpr uint32_t kVersion = 1;
-constexpr size_t kHeaderSize = 16;
-constexpr size_t kCapacity = LOG_CAPACITY_BYTES;
+// Log files are LOG_DIR/<8-digit index>.log, indices increasing forever. The
+// newest is held open for appending; the oldest is deleted once there are more
+// than LOG_MAX_FILES of them. The index range is recovered by scanning the
+// directory at boot, so there is no head pointer or header to corrupt.
+constexpr size_t kFileBytes = LOG_FILE_BYTES;
+constexpr uint32_t kMaxFiles = LOG_MAX_FILES;
 
 // Staged in RAM so we are not doing a flash write per log line.
 constexpr size_t kStageSize = 4096;
 constexpr size_t kFlushThreshold = 2048;
 constexpr uint32_t kFlushIntervalMs = 5000;
 
-File g_file;
+File g_tail;
 bool g_ready = false;
-uint32_t g_head = 0;     // write offset within the data region
-uint32_t g_wrapped = 0;  // 1 once the ring has overwritten at least once
+uint32_t g_oldest = 0;  // lowest index present
+uint32_t g_newest = 0;  // highest index present; this is the open tail
+uint32_t g_tailBytes = 0;
 uint8_t g_stage[kStageSize];
 size_t g_stageLen = 0;
 uint32_t g_lastFlushMs = 0;
@@ -38,57 +40,86 @@ const char *levelName(LogLevel level) {
   }
 }
 
-void writeHeader() {
-  if (!g_ready) return;
-  uint32_t hdr[4] = {kMagic, kVersion, g_head, g_wrapped};
-  g_file.seek(0);
-  g_file.write(reinterpret_cast<const uint8_t *>(hdr), sizeof(hdr));
-  g_file.flush();
+void filePath(uint32_t index, char *out, size_t outLen) {
+  snprintf(out, outLen, LOG_DIR "/%08lu.log", static_cast<unsigned long>(index));
 }
 
-bool preallocate() {
-  File f = LittleFS.open(LOG_FILE_PATH, "w", true);
-  if (!f) return false;
-  uint32_t hdr[4] = {kMagic, kVersion, 0, 0};
-  f.write(reinterpret_cast<const uint8_t *>(hdr), sizeof(hdr));
-  uint8_t zeros[256];
-  memset(zeros, 0, sizeof(zeros));
-  size_t remaining = kCapacity;
-  while (remaining) {
-    size_t n = remaining < sizeof(zeros) ? remaining : sizeof(zeros);
-    if (f.write(zeros, n) != n) {
-      f.close();
-      return false;
-    }
-    remaining -= n;
+// Accepts "<digits>.log", with or without a leading directory, which is what
+// File::name() returns depending on core version.
+bool parseIndex(const char *name, uint32_t *indexOut) {
+  const char *base = strrchr(name, '/');
+  base = base ? base + 1 : name;
+
+  const char *dot = strchr(base, '.');
+  if (!dot || strcmp(dot, ".log") != 0 || dot == base) return false;
+  for (const char *c = base; c < dot; c++) {
+    if (*c < '0' || *c > '9') return false;
   }
-  f.close();
+  *indexOut = static_cast<uint32_t>(strtoul(base, nullptr, 10));
   return true;
 }
 
-// Appends into the ring, splitting across the wrap point if needed.
-void ringWrite(const uint8_t *data, size_t len) {
-  if (!g_ready || len == 0) return;
-  if (len > kCapacity) {  // absurdly long single write; keep only the tail
-    data += len - kCapacity;
-    len = kCapacity;
+// Finds the existing index range. Returns false when the directory holds no
+// log files yet.
+bool scanRange(uint32_t *oldestOut, uint32_t *newestOut) {
+  File dir = LittleFS.open(LOG_DIR);
+  if (!dir || !dir.isDirectory()) {
+    if (dir) dir.close();
+    return false;
   }
-  size_t firstChunk = kCapacity - g_head;
-  if (firstChunk > len) firstChunk = len;
-  g_file.seek(kHeaderSize + g_head);
-  g_file.write(data, firstChunk);
-  g_head += firstChunk;
-  if (g_head >= kCapacity) {
-    g_head = 0;
-    g_wrapped = 1;
+
+  bool found = false;
+  uint32_t lo = 0, hi = 0;
+  while (File entry = dir.openNextFile()) {
+    uint32_t index;
+    if (!entry.isDirectory() && parseIndex(entry.name(), &index)) {
+      if (!found || index < lo) lo = index;
+      if (!found || index > hi) hi = index;
+      found = true;
+    }
+    entry.close();
   }
-  size_t rest = len - firstChunk;
-  if (rest) {
-    g_file.seek(kHeaderSize);
-    g_file.write(data + firstChunk, rest);
-    g_head = rest;
-    g_wrapped = 1;
+  dir.close();
+
+  if (found) {
+    *oldestOut = lo;
+    *newestOut = hi;
   }
+  return found;
+}
+
+void pruneOldest() {
+  while (g_newest - g_oldest + 1 > kMaxFiles) {
+    char path[48];
+    filePath(g_oldest, path, sizeof(path));
+    LittleFS.remove(path);
+    g_oldest++;
+  }
+}
+
+// Starts a new tail file. Caller closes the previous one.
+bool openTail(uint32_t index, const char *mode) {
+  char path[48];
+  filePath(index, path, sizeof(path));
+  g_tail = LittleFS.open(path, mode, true);
+  if (!g_tail) return false;
+  g_tailBytes = static_cast<uint32_t>(g_tail.size());
+  return true;
+}
+
+// Rolls over when `incoming` would push the tail past kFileBytes, so a flush is
+// never split across two files.
+bool ensureRoom(size_t incoming) {
+  if (g_tailBytes + incoming <= kFileBytes) return true;
+
+  g_tail.close();
+  g_newest++;
+  if (!openTail(g_newest, "w")) {
+    g_ready = false;
+    return false;
+  }
+  pruneOldest();
+  return true;
 }
 
 void stampPrefix(char *out, size_t outLen, LogLevel level, const char *tag) {
@@ -117,37 +148,32 @@ void logBegin() {
     prefs.end();
   }
 
-  g_file = LittleFS.open(LOG_FILE_PATH, "r+");
-  bool needsInit = !g_file || g_file.size() < kHeaderSize + kCapacity;
-  if (!needsInit) {
-    uint32_t hdr[4] = {0, 0, 0, 0};
-    g_file.seek(0);
-    g_file.read(reinterpret_cast<uint8_t *>(hdr), sizeof(hdr));
-    if (hdr[0] != kMagic || hdr[1] != kVersion || hdr[2] >= kCapacity) {
-      needsInit = true;
-    } else {
-      g_head = hdr[2];
-      g_wrapped = hdr[3] ? 1 : 0;
-    }
-  }
-
-  if (needsInit) {
-    if (g_file) g_file.close();
-    Serial.println(F("[log] initialising 1 MiB log ring, this takes a moment..."));
-    if (!preallocate()) {
-      Serial.println(F("[log] ERROR: could not create log ring; serial-only logging"));
-      return;
-    }
-    g_file = LittleFS.open(LOG_FILE_PATH, "r+");
-    g_head = 0;
-    g_wrapped = 0;
-  }
-
-  if (!g_file) {
-    Serial.println(F("[log] ERROR: log ring unavailable; serial-only logging"));
+  if (!LittleFS.exists(LOG_DIR) && !LittleFS.mkdir(LOG_DIR)) {
+    Serial.println(F("[log] ERROR: could not create " LOG_DIR "; serial-only logging"));
     return;
   }
+
+  bool opened;
+  if (scanRange(&g_oldest, &g_newest)) {
+    // Resume appending to the newest file, rolling over if it is already full.
+    opened = openTail(g_newest, "a");
+    if (opened && g_tailBytes >= kFileBytes) {
+      g_tail.close();
+      g_newest++;
+      opened = openTail(g_newest, "w");
+    }
+  } else {
+    g_oldest = g_newest = 1;
+    opened = openTail(g_newest, "w");
+  }
+
+  if (!opened) {
+    Serial.println(F("[log] ERROR: log file unavailable; serial-only logging"));
+    return;
+  }
+
   g_ready = true;
+  pruneOldest();
   g_lastFlushMs = millis();
 }
 
@@ -182,9 +208,15 @@ void logPrintf(LogLevel level, const char *tag, const char *fmt, ...) {
 
 void logFlush() {
   if (!g_ready || g_stageLen == 0) return;
-  ringWrite(g_stage, g_stageLen);
+
+  if (ensureRoom(g_stageLen)) {
+    g_tailBytes += g_tail.write(g_stage, g_stageLen);
+    g_tail.flush();
+  }
+
+  // Dropped either way: staging more would cost log lines we can still print to
+  // the serial port, and the buffer must not grow without bound.
   g_stageLen = 0;
-  writeHeader();
   g_lastFlushMs = millis();
 }
 
@@ -194,7 +226,16 @@ void logTick() {
 
 size_t logUsedBytes() {
   if (!g_ready) return 0;
-  return g_wrapped ? kCapacity : g_head;
+  size_t total = g_tailBytes;
+  for (uint32_t i = g_oldest; i < g_newest; i++) {
+    char path[48];
+    filePath(i, path, sizeof(path));
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    total += f.size();
+    f.close();
+  }
+  return total;
 }
 
 uint32_t logBootId() { return g_bootId; }
@@ -207,45 +248,14 @@ void logDumpTo(Print &out) {
   }
 
   uint8_t buf[512];
-  // After a wrap the oldest bytes start mid-line; drop that fragment.
-  bool skippingFragment = g_wrapped != 0;
-
-  auto emit = [&](uint32_t start, uint32_t len) {
-    uint32_t off = start;
-    uint32_t remaining = len;
-    while (remaining) {
-      size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
-      g_file.seek(kHeaderSize + off);
-      size_t got = g_file.read(buf, want);
-      if (got == 0) return;
-      size_t begin = 0;
-      if (skippingFragment) {
-        bool found = false;
-        for (size_t i = 0; i < got; i++) {
-          if (buf[i] == '\n') {
-            begin = i + 1;
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          off += got;
-          remaining -= got;
-          continue;
-        }
-        skippingFragment = false;
-      }
-      if (got > begin) out.write(buf + begin, got - begin);
-      off += got;
-      remaining -= got;
-    }
-  };
-
-  if (g_wrapped) {
-    emit(g_head, kCapacity - g_head);
-    emit(0, g_head);
-  } else {
-    emit(0, g_head);
+  for (uint32_t i = g_oldest; i <= g_newest; i++) {
+    char path[48];
+    filePath(i, path, sizeof(path));
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    size_t got;
+    while ((got = f.read(buf, sizeof(buf))) > 0) out.write(buf, got);
+    f.close();
   }
   out.flush();
 }
@@ -253,7 +263,19 @@ void logDumpTo(Print &out) {
 void logClear() {
   if (!g_ready) return;
   g_stageLen = 0;
-  g_head = 0;
-  g_wrapped = 0;
-  writeHeader();
+  g_tail.close();
+
+  for (uint32_t i = g_oldest; i <= g_newest; i++) {
+    char path[48];
+    filePath(i, path, sizeof(path));
+    LittleFS.remove(path);
+  }
+
+  // Keep counting up rather than reusing names, so a half-deleted state cannot
+  // leave a stale file that outlives the ones we just wrote.
+  g_oldest = g_newest = g_newest + 1;
+  if (!openTail(g_newest, "w")) {
+    g_ready = false;
+    Serial.println(F("[log] ERROR: could not reopen log after clear; serial-only logging"));
+  }
 }

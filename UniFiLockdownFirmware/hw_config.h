@@ -66,10 +66,20 @@
 #define UNIFI_API_BASE_PATH "/api/v1/developer"
 #define UNIFI_HTTP_TIMEOUT_MS 15000
 
-// Persistent log ring buffer, held in LittleFS. Requires a filesystem
-// partition of at least 2 MB (see README).
-#define LOG_CAPACITY_BYTES (1024UL * 1024UL)
-#define LOG_FILE_PATH "/log.ring"
+// Persistent log, held in LittleFS as a rotating set of files under LOG_DIR.
+// The newest file is appended to; once LOG_MAX_FILES exist the oldest is
+// deleted, so the log rolls off at roughly LOG_CAPACITY_BYTES.
+//
+// 128 KiB x 8 was measured on real hardware: append and rotation cost bottoms
+// out around 64-128 KiB files. Smaller files mean more directory entries for
+// LittleFS to scan (32 KiB/32 files cost ~2x the append time of 128 KiB/8),
+// larger files make each append more expensive again. Do not implement this as
+// random-access writes into one big file - LittleFS is copy-on-write, and an
+// in-place write mid-file took ~5 s for 200 bytes. See README.
+#define LOG_DIR "/logs"
+#define LOG_FILE_BYTES (128UL * 1024UL)
+#define LOG_MAX_FILES 8
+#define LOG_CAPACITY_BYTES (LOG_FILE_BYTES * LOG_MAX_FILES)
 #define SNAPSHOT_PATH "/policies.json"
 #define SNAPSHOT_TMP_PATH "/policies.tmp"
 

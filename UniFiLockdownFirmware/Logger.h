@@ -1,8 +1,9 @@
-// Logger.h - serial + persistent ring-buffer logging.
+// Logger.h - serial + persistent rotating-file logging.
 //
-// Every line goes to the serial port immediately and into a fixed-size ring
-// buffer in flash. Once the ring is full the oldest bytes are overwritten, so
-// the on-flash log never grows past LOG_CAPACITY_BYTES.
+// Every line goes to the serial port immediately and into a set of rotating
+// files in flash. Lines are appended to the newest file; once it reaches
+// LOG_FILE_BYTES a new one starts and the oldest is deleted, so the on-flash
+// log rolls off at roughly LOG_CAPACITY_BYTES.
 
 #pragma once
 
@@ -10,18 +11,19 @@
 
 enum LogLevel { LOG_LEVEL_DEBUG, LOG_LEVEL_INFO, LOG_LEVEL_WARN, LOG_LEVEL_ERROR };
 
-// Mounts the ring buffer file, pre-allocating it on first boot. Safe to call
-// before the filesystem is available; logging then degrades to serial only.
+// Opens the log directory and resumes appending to the newest file. Safe to
+// call before the filesystem is available; logging then degrades to serial only.
 void logBegin();
 
 void logPrintf(LogLevel level, const char *tag, const char *fmt, ...);
 
-// Writes the whole ring to `out`, oldest line first.
+// Writes every retained file to `out`, oldest line first.
 void logDumpTo(Print &out);
 
 void logClear();
 
-// Bytes currently held in the ring (never exceeds LOG_CAPACITY_BYTES).
+// Bytes currently held on flash across all retained files. Rolls off in whole
+// files, so this sits somewhere below LOG_CAPACITY_BYTES.
 size_t logUsedBytes();
 
 // Pushes staged bytes to flash. Called automatically by logTick().

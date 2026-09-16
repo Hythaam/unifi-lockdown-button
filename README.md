@@ -16,7 +16,7 @@ flash and survive power cycles.
 | --- | --- |
 | `UniFiLockdownFirmware.ino` | `setup()` / `loop()` wiring |
 | `hw_config.h` | **Pin map and build constants — verify this first** |
-| `Logger.{h,cpp}` | Serial mirror + 1 MiB ring buffer in LittleFS |
+| `Logger.{h,cpp}` | Serial mirror + rotating log files in LittleFS |
 | `Config.{h,cpp}` | NVS-backed parameters, validation and metadata |
 | `ButtonInput.{h,cpp}` | Debounced G44 input, NO/NC handling, test override |
 | `StatusLed.{h,cpp}` | Non-blocking blink-pattern player |
@@ -64,18 +64,48 @@ differently, `UnifiAccess.cpp` is the only file that needs to change.
 against the API docs for your controller version before trusting the device with
 a live door. Run `test_lockdown_set` on a lab controller first.
 
-**4. Log ring pre-allocation fails on real ESP32-P4 hardware (open issue).**
-On real M5UnitPoEP4 hardware (esp32 core 3.3.11), `LittleFS.open` +
-`preallocate()`'s write loop in `Logger.cpp` fails partway through the 1 MiB
-ring file with `esp_littlefs: ... No more free space`, on a freshly erased
-chip, regardless of filesystem partition size (reproduced at both ~1.9 MB and
-3 MB). The device never gets past this to print its startup banner. This
-contradicts the "device still runs without persistent logs" claim that used
-to be here — that claim was never verified against hardware and is wrong.
-Until this is root-caused (candidates: an ESP32-P4 `esp_littlefs`
-component bug, or a bug in `preallocate()`'s write-loop error handling not
-actually stopping on failure), **do not rely on the log ring**; the serial
-mirror side of logging is unaffected once this is fixed.
+**4. Why the log is rotating files, not a ring buffer (fixed; do not undo).**
+`Logger.cpp` originally implemented the log as random-access `seek()` +
+`write()` into a pre-allocated 1 MiB file. That bricked the boot. LittleFS is
+copy-on-write and stores files as CTZ skip-lists, so an in-place write in the
+middle of a large file rewrites a large part of the block chain. Measured on
+real M5UnitPoEP4 hardware (esp32 core 3.3.11, 3 MB filesystem partition):
+
+| Operation on a 1 MiB LittleFS file | Measured cost |
+| --- | --- |
+| Sequential append, 256-byte writes | ~3 s for the whole 1 MiB (fine) |
+| `seek()` + `write()` of **200 bytes** mid-file | **4.7 s** |
+| Same, second time | **5.2 s** |
+| Same, third time | did not complete |
+
+The device pre-allocated fine, then each of the first log flushes stalled for
+seconds and churned flash until the partition was exhausted
+(`esp_littlefs: ... No more free space`), wedging about 12 seconds into boot —
+deterministically, from a fully erased chip, at every partition size tried.
+
+This was a design bug here, **not** a platform or LittleFS defect: sequential
+writes of the same size on the same hardware are fine, and per-file overhead is
+a constant 12 KB. LittleFS is simply not a backing store for a random-access
+ring buffer. See
+[littlefs #1054](https://github.com/littlefs-project/littlefs/issues/1054) and
+[DESIGN.md](https://github.com/littlefs-project/littlefs/blob/master/DESIGN.md).
+
+It is now a rotating set of append-only files (`LOG_DIR`, `LOG_FILE_BYTES`,
+`LOG_MAX_FILES`), which only ever appends to the newest file and deletes whole
+old ones — both operations LittleFS handles well. File size was picked by
+measurement, appending 2 KiB at a time (the real flush size) at steady state:
+
+| File size | Files | Append avg | Append worst | Rotate avg | Rotate worst |
+| --- | --- | --- | --- | --- | --- |
+| 32 KiB | 32 | 33.1 ms | 358 ms | 69.1 ms | 478 ms |
+| 64 KiB | 16 | 18.4 ms | 208 ms | 37.8 ms | 227 ms |
+| **128 KiB** | **8** | **17.8 ms** | **147 ms** | **28.2 ms** | **162 ms** |
+| 256 KiB | 4 | 26.1 ms | 125 ms | — | — |
+
+It is a U-curve: below ~64 KiB the cost of scanning directory entries
+dominates, above ~128 KiB the per-file append cost takes over. 128 KiB x 8 sits
+at the bottom. Note this means logs roll off in whole 128 KiB files, so the
+retained log sits between ~896 KiB and 1 MiB rather than at exactly 1 MiB.
 
 ---
 
@@ -105,18 +135,24 @@ the correct target.
 3. **Library Manager** — install **ArduinoJson v7.x** (Benoit Blanchon). No
    other third-party libraries are needed; `LittleFS`, `Preferences`, `ETH`,
    `HTTPClient` and `NetworkClientSecure` all ship with the core.
-4. **Partition scheme** — pick one with a filesystem partition of **at least
-   2 MB**, e.g. "No OTA (1MB APP/3MB SPIFFS)". The board's own default scheme
-   only gives ~1.5 MB. (This satisfies the letter of the requirement, but see
-   item 4 above — even 3 MB currently fails at boot on real hardware.)
+4. **Partition scheme** — the retained log measures ~1.22 MB on flash for
+   1 MiB of log text (LittleFS overhead is ~17%), so the filesystem partition
+   needs to be comfortably above that. "No OTA (1MB APP/3MB SPIFFS)" is what
+   `scripts/build.sh` uses; the board's own default only gives ~1.5 MB.
 5. **USB CDC On Boot** — enable it, so the console appears on the native USB
    port and the device can tell when a terminal opens the port. Confirmed via
    hardware test: without this, `Serial` produces no output on the native USB
    port at all.
 
-First boot writes the 1 MiB ring file; expect a few seconds of silence with a
-`[log] initialising 1 MiB log ring` notice on the serial port — assuming
-issue 4 above is resolved before you rely on this.
+Logs are written to `/logs` as rotating files; nothing is pre-allocated, so
+first boot is not slow.
+
+**Reading the serial console on macOS.** Opening the port resets the chip
+(`rst:0x17 CHIP_USB_UART_RESET`), and plain `cat`/`screen` against
+`/dev/cu.usbmodem*` proved unreliable here. If the console gives you nothing,
+that is likely the host side rather than the firmware. Reading device state
+out of NVS with `esptool read-flash 0x9000 0x5000` and decoding it, or dumping
+the filesystem partition directly, was far more dependable for debugging.
 
 ---
 
@@ -175,8 +211,8 @@ sits somewhere physically accessible.
 | --- | --- |
 | `help`, `?` | Status + command list + parameter summary + whether config is complete |
 | `status` | Status block only |
-| `getlogs` | Streams the ring buffer, oldest line first |
-| `clearlogs` | Erases the ring |
+| `getlogs` | Streams every retained log file, oldest line first |
+| `clearlogs` | Deletes every retained log file |
 | `config get` | Every parameter: description, sample, current value, required-ness |
 | `config get <parameter>` | One parameter |
 | `config set <parameter> <value>` | Validates, stores, then prints the same block a `get` would |
@@ -246,9 +282,10 @@ policies then have to be restored by hand from `/policies.json`.
 
 ## Logging
 
-Every line goes to the serial port and into the flash ring. Lines carry a boot
-counter plus uptime until SNTP sets the clock, then a UTC timestamp — so a
-dumped log tells you which power cycle a line came from.
+Every line goes to the serial port and into the newest file under `/logs`.
+Lines carry a boot counter plus uptime until SNTP sets the clock, then a UTC
+timestamp — so a dumped log tells you which power cycle a line came from.
+Rotation happens on a flush boundary, so a line is never split across files.
 
 Logged events: button edges (hardware and simulated), link up/down and DHCP
 lease, every configuration change (parameter name only, for secrets), every
@@ -276,7 +313,7 @@ always shows everything. At most ~5 seconds of log is lost in a hard crash.
   want to move to a task on the second core.
 - No PHI or PII is stored on the device. The snapshot holds policy IDs, policy
   names and door/door-group IDs only — no user records. If your policy names
-  embed personal information, treat `/policies.json` and the log ring as
+  embed personal information, treat `/policies.json` and `/logs` as
   sensitive.
 
 ---

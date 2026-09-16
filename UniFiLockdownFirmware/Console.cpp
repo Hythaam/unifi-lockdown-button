@@ -122,12 +122,12 @@ void dispatch(const String &line, Print &out) {
     out.println(F("----- BEGIN LOG -----"));
     logDumpTo(out);
     out.println(F("----- END LOG -----"));
-    out.printf("(%u of %lu bytes held in the ring buffer)\r\n", logUsedBytes(),
+    out.printf("(%u of %lu bytes held on flash)\r\n", logUsedBytes(),
                static_cast<unsigned long>(LOG_CAPACITY_BYTES));
   } else if (lower == "clearlogs") {
     logClear();
-    LOGI(kTag, "log ring cleared by serial command");
-    out.println(F("OK: log ring cleared."));
+    LOGI(kTag, "log cleared by serial command");
+    out.println(F("OK: log cleared."));
   } else if (lower == "config") {
     handleConfig(args, out);
   } else if (lower == "test_lockdown_set") {
