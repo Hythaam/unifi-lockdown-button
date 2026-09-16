@@ -42,7 +42,11 @@
 #define ETH_PIN_MDC 31
 #define ETH_PIN_MDIO 52
 #define ETH_PIN_POWER 51
-#define ETH_CLOCK_MODE ETH_CLOCK_GPIO0_IN
+// ESP32-P4's eth_clock_mode_t is emac_rmii_clock_mode_t, not the classic
+// ESP32 GPIO-numbered enum: only EMAC_CLK_EXT_IN / EMAC_CLK_OUT exist here.
+// EMAC_CLK_EXT_IN means the PHY drives the RMII clock and the P4 reads it in
+// (the same intent as the classic ESP32's ETH_CLOCK_GPIO0_IN).
+#define ETH_CLOCK_MODE EMAC_CLK_EXT_IN
 #else
 #define ETH_PHY_KIND ETH_PHY_W5500
 #define ETH_PHY_ADDRESS 1

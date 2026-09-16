@@ -14,7 +14,7 @@ flash and survive power cycles.
 
 | File | Purpose |
 | --- | --- |
-| `UniFiLockdown.ino` | `setup()` / `loop()` wiring |
+| `UniFiLockdownFirmware.ino` | `setup()` / `loop()` wiring |
 | `hw_config.h` | **Pin map and build constants — verify this first** |
 | `Logger.{h,cpp}` | Serial mirror + 1 MiB ring buffer in LittleFS |
 | `Config.{h,cpp}` | NVS-backed parameters, validation and metadata |
@@ -24,10 +24,16 @@ flash and survive power cycles.
 | `UnifiAccess.{h,cpp}` | UniFi Access developer API client |
 | `Lockdown.{h,cpp}` | Snapshot / clear / restore state machine |
 | `Console.{h,cpp}` | Serial command parser and help output |
+| `../scripts/setup-arduino-cli.sh` | Installs arduino-cli, the esp32 core and ArduinoJson |
+| `../scripts/build.sh` | Compiles and/or uploads from the command line |
+
+Arduino requires a sketch's `.ino` file to be named after its containing
+folder, so the sketch file is `UniFiLockdownFirmware.ino`, not
+`UniFiLockdown.ino`.
 
 ---
 
-## Before the first flash — three things to verify
+## Before the first flash — things to verify
 
 These are the parts I could not confirm against your exact hardware and
 controller. Each is isolated so it is a small edit.
@@ -37,6 +43,12 @@ PHY type and the RMII pins are placeholders. Check them against the M5Stack
 schematic for your board revision. If the unit fronts the PHY over SPI instead
 of RMII, set `ETH_IFACE_MODE` to `ETH_IFACE_SPI` and fill in the SPI pins. The
 button pin (G44) is per your requirement and needs no change.
+
+`ETH_CLOCK_MODE` is already fixed to `EMAC_CLK_EXT_IN` for this reason: on
+ESP32-P4, `eth_clock_mode_t` is `emac_rmii_clock_mode_t` from the IDF, a
+different enum from classic ESP32's GPIO-numbered one — `ETH_CLOCK_GPIO0_IN`
+doesn't exist on P4 and fails to compile. `EMAC_CLK_EXT_IN` (PHY drives the
+RMII clock, P4 reads it in) is the P4 equivalent of the original intent.
 
 **2. UniFi Access data model.** In UniFi Access an *access policy* carries a
 `resources` array — the doors and door groups it applies to — and policies are
@@ -52,25 +64,59 @@ differently, `UnifiAccess.cpp` is the only file that needs to change.
 against the API docs for your controller version before trusting the device with
 a live door. Run `test_lockdown_set` on a lab controller first.
 
+**4. Log ring pre-allocation fails on real ESP32-P4 hardware (open issue).**
+On real M5UnitPoEP4 hardware (esp32 core 3.3.11), `LittleFS.open` +
+`preallocate()`'s write loop in `Logger.cpp` fails partway through the 1 MiB
+ring file with `esp_littlefs: ... No more free space`, on a freshly erased
+chip, regardless of filesystem partition size (reproduced at both ~1.9 MB and
+3 MB). The device never gets past this to print its startup banner. This
+contradicts the "device still runs without persistent logs" claim that used
+to be here — that claim was never verified against hardware and is wrong.
+Until this is root-caused (candidates: an ESP32-P4 `esp_littlefs`
+component bug, or a bug in `preallocate()`'s write-loop error handling not
+actually stopping on failure), **do not rely on the log ring**; the serial
+mirror side of logging is unaffected once this is fixed.
+
 ---
 
-## Board and library setup (Arduino IDE)
+## Board and library setup
+
+### Option A — arduino-cli (scripted)
+
+```bash
+./scripts/setup-arduino-cli.sh                       # one-time: installs arduino-cli, the esp32 core, ArduinoJson
+./scripts/build.sh compile                            # compile only
+./scripts/build.sh upload /dev/cu.usbmodem2101        # compile + flash (use your board's port)
+```
+
+See `scripts/build.sh` for the exact FQBN and board options used, and why.
+There is no dedicated M5UnitPoEP4 entry in the esp32 core's board list, but
+this firmware has no M5Stack SDK dependency (no `M5Unified.h` / `M5.begin()`)
+— it's built entirely on `ETH.h` / `Network.h` / `LittleFS` from the esp32
+core — so the generic **ESP32P4 Dev Module** (`esp32:esp32:esp32p4`) FQBN is
+the correct target.
+
+### Option B — Arduino IDE
 
 1. **Boards Manager** — install *esp32 by Espressif Systems*, **v3.1.0 or
    newer** (ESP32-P4 support and the `ETH.h` / `Network.h` APIs used here).
-2. **Board** — select the M5Stack PoE P4 / generic ESP32-P4 entry.
+2. **Board** — select **ESP32P4 Dev Module** (see note above on why there's
+   no M5-specific entry to pick instead).
 3. **Library Manager** — install **ArduinoJson v7.x** (Benoit Blanchon). No
    other third-party libraries are needed; `LittleFS`, `Preferences`, `ETH`,
    `HTTPClient` and `NetworkClientSecure` all ship with the core.
 4. **Partition scheme** — pick one with a filesystem partition of **at least
-   2 MB**. The log ring alone is 1 MiB and is pre-allocated on first boot; the
-   policy snapshot needs room alongside it. If the filesystem is too small the
-   device still runs, but logs will not persist and it says so on the console.
+   2 MB**, e.g. "No OTA (1MB APP/3MB SPIFFS)". The board's own default scheme
+   only gives ~1.5 MB. (This satisfies the letter of the requirement, but see
+   item 4 above — even 3 MB currently fails at boot on real hardware.)
 5. **USB CDC On Boot** — enable it, so the console appears on the native USB
-   port and the device can tell when a terminal opens the port.
+   port and the device can tell when a terminal opens the port. Confirmed via
+   hardware test: without this, `Serial` produces no output on the native USB
+   port at all.
 
 First boot writes the 1 MiB ring file; expect a few seconds of silence with a
-`[log] initialising 1 MiB log ring` notice on the serial port.
+`[log] initialising 1 MiB log ring` notice on the serial port — assuming
+issue 4 above is resolved before you rely on this.
 
 ---
 
