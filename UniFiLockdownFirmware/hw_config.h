@@ -11,7 +11,7 @@
 #include <Arduino.h>
 
 #define FW_NAME "UniFi Access Lockdown Controller"
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
 
 // ---------------------------------------------------------------- VERIFY ----
 

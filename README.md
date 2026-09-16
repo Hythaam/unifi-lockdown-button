@@ -1,9 +1,16 @@
 # UniFi Access Lockdown Controller — M5Stack M5UnitPoEP4
 
 A wired button on **G44** puts UniFi Access into lockdown. While the button is
-held, every access policy except the configured exempt policies has its door /
-door-group resources cleared. When the button is released the originals are
-written back from a snapshot taken at the moment of engagement.
+held, every hub-bound door is force-locked (`lock_rule: keep_lock`) — this
+overrides door **unlock schedules**, which ignore badge policies entirely and
+would otherwise leave scheduled-open doors standing open during a lockdown
+(verified on a live UDM-Pro) — and every access policy except the configured
+exempt policies has its door / door-group resources cleared. Force-locked
+doors still honour valid badges, so exempt policy holders keep access. When
+the button is released the policy resources are written back from a snapshot
+taken at the moment of engagement and every door is returned to its
+configured schedule (`lock_rule: reset` — note this also discards any manual
+lock rule an operator had set before the lockdown).
 
 Everything is driven from the USB serial console. Configuration and logs live in
 flash and survive power cycles.
@@ -66,8 +73,10 @@ schedules; only the door bindings move. If your controller models this
 differently, `UnifiAccess.cpp` is the only file that needs to change.
 
 **3. API endpoints.** The client uses
-`GET /api/v1/developer/access_policies` and
-`PUT /api/v1/developer/access_policies/{id}` on port 12445. Confirm these
+`GET /api/v1/developer/access_policies`,
+`PUT /api/v1/developer/access_policies/{id}`,
+`GET /api/v1/developer/doors` and
+`PUT /api/v1/developer/doors/{id}/lock_rule` on port 12445. Confirm these
 against the API docs for your controller version before trusting the device with
 a live door. Run `test_lockdown_set` on a lab controller first.
 

@@ -17,11 +17,21 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # Board options, and why:
 #   CDCOnBoot=cdc     Required for Serial to appear on the native USB port at
 #                     boot, matching the "USB CDC On Boot" step in README.md.
+#   USBMode=hwcdc     The P4 default is USB-OTG (TinyUSB), which routes Serial
+#                     to the OTG controller nothing is wired to; hwcdc puts it
+#                     on the USB-Serial-JTAG port the USB-C actually exposes.
+#                     Verified on hardware: with the OTG default the console
+#                     is silent.
 #   PartitionScheme   The board's own default (4M, ~1.5MB filesystem) is below
-#                     the >= 2MB the README requires for the log ring. noota_3g
-#                     (1MB APP / 3MB SPIFFS) meets that -- but see the KNOWN
-#                     ISSUE note below before relying on it.
-FQBN="esp32:esp32:esp32p4:CDCOnBoot=cdc,PartitionScheme=noota_3g"
+#                     the >= 2MB the README requires for the logs. noota_3g
+#                     (1MB APP / 3MB SPIFFS) met that but the firmware grew to
+#                     91% of its 1MB app slot. esp_sr_16 has room but its
+#                     upload step demands an ESP-SR srmodels.bin this sketch
+#                     does not build, so no_ota (2MB APP / 2MB SPIFFS) it is:
+#                     app at ~46%, filesystem still comfortably above the
+#                     ~1.22MB the retained log measures. First boot after
+#                     switching schemes reformats LittleFS, wiping old logs.
+FQBN="esp32:esp32:esp32p4:CDCOnBoot=cdc,USBMode=hwcdc,PartitionScheme=no_ota"
 SKETCH_DIR="UniFiLockdownFirmware"
 
 case "${1:-}" in

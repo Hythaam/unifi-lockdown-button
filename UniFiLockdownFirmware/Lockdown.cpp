@@ -142,6 +142,39 @@ bool exemptListUsable(JsonArrayConst policies, const String &csv, String &why) {
   return true;
 }
 
+// Applies a lock rule to every hub-bound door. "keep_lock" holds doors locked
+// over their unlock schedules (valid badges still work, so exempt policies
+// keep their access); "reset" returns doors to their configured schedules.
+// Doors without a hub cannot be driven and are skipped.
+bool applyDoorLockRule(const char *ruleType, const char *verb) {
+  JsonDocument doors;
+  UnifiCallResult fetchResult = unifiFetchDoors(doors);
+  if (!fetchResult.ok) {
+    fail(String("could not fetch doors to ") + verb + ": " + fetchResult.message);
+    return false;
+  }
+
+  uint32_t applied = 0;
+  uint32_t skipped = 0;
+  for (JsonObjectConst door : doors["data"].as<JsonArrayConst>()) {
+    if (!(door["is_bind_hub"] | false)) {
+      skipped++;
+      continue;
+    }
+    const char *id = door["id"] | "";
+    UnifiCallResult putResult = unifiSetDoorLockRule(id, ruleType);
+    if (!putResult.ok) {
+      fail(String("could not ") + verb + " door " + id + " (" + (door["name"] | "?") +
+           "): " + putResult.message);
+      return false;
+    }
+    applied++;
+  }
+  LOGI(kTag, "%s %lu doors (%lu without a hub skipped)", verb,
+       static_cast<unsigned long>(applied), static_cast<unsigned long>(skipped));
+  return true;
+}
+
 bool engage() {
   String exemptIds = configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
 
@@ -173,6 +206,20 @@ bool engage() {
     return false;
   }
 
+  // Doors are force-locked before policies are cleared so the physical
+  // lockdown lands first: a door on an unlock schedule ignores badge policies
+  // entirely and would otherwise stay open. keep_lock still honours valid
+  // badges, so exempt policy holders retain access throughout.
+  //
+  // NOT YET VALIDATED ON HARDWARE: the API reference (7.10) documents
+  // lock_early / lock_now specifically for terminating an *active* unlock
+  // schedule, and only describes keep_lock as setting the "keep locked"
+  // state. It is unconfirmed whether keep_lock alone immediately locks a door
+  // that is mid-unlock-schedule (the Kids West case). Test against a
+  // scheduled-open door before trusting this; if keep_lock does not lock it
+  // immediately, issue lock_now first, then keep_lock to hold it.
+  if (!applyDoorLockRule("keep_lock", "force-lock")) return false;
+
   uint32_t cleared = 0;
   uint32_t skipped = 0;
   for (JsonObjectConst policy : snapshot["policies"].as<JsonArrayConst>()) {
@@ -193,8 +240,8 @@ bool engage() {
   }
 
   setFullyEngaged(true);
-  LOGI(kTag, "LOCKDOWN ENGAGED - cleared door/door-group resources on %lu policies, "
-             "left %lu exempt policies untouched",
+  LOGI(kTag, "LOCKDOWN ENGAGED - doors force-locked over their schedules, cleared "
+             "door/door-group resources on %lu policies, left %lu exempt policies untouched",
        static_cast<unsigned long>(cleared), static_cast<unsigned long>(skipped));
   return true;
 }
@@ -232,9 +279,16 @@ bool restore() {
     restored++;
   }
 
+  // Return every door to its configured schedule. This also discards any
+  // manual lock rule an operator set before the lockdown, which is the safer
+  // default coming out of an emergency. On failure the snapshot is kept and
+  // the whole restore retries; the policy PUTs above are idempotent.
+  if (!applyDoorLockRule("reset", "reset")) return false;
+
   LittleFS.remove(SNAPSHOT_PATH);
   setFullyEngaged(false);
-  LOGI(kTag, "LOCKDOWN LIFTED - restored resources on %lu policies, snapshot removed",
+  LOGI(kTag, "LOCKDOWN LIFTED - restored resources on %lu policies, door schedules "
+             "reinstated, snapshot removed",
        static_cast<unsigned long>(restored));
   return true;
 }
