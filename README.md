@@ -163,12 +163,24 @@ the correct target.
 Logs are written to `/logs` as rotating files; nothing is pre-allocated, so
 first boot is not slow.
 
-**Reading the serial console on macOS.** Opening the port resets the chip
-(`rst:0x17 CHIP_USB_UART_RESET`), and plain `cat`/`screen` against
-`/dev/cu.usbmodem*` proved unreliable here. If the console gives you nothing,
-that is likely the host side rather than the firmware. Reading device state
-out of NVS with `esptool read-flash 0x9000 0x5000` and decoding it, or dumping
-the filesystem partition directly, was far more dependable for debugging.
+**Reading the serial console on macOS.** The USB-Serial-JTAG port resets the
+chip whenever RTS is high while DTR is low (`rst:0x17 CHIP_USB_UART_RESET`), and
+macOS raises both lines on open, so most ways of opening the port reset the
+board, sometimes straight into ROM download mode (`boot:0x204 ... waiting for
+download`). Plain `cat`/`screen` hit this. What works reliably is opening with
+DTR high and RTS low, so the reset condition never occurs:
+
+```python
+import serial
+s = serial.Serial(); s.port = "/dev/cu.usbmodem2201"; s.baudrate = 115200
+s.dtr = True; s.rts = False   # set before open(): no reset, console attaches live
+s.open()
+```
+
+If the board does land in download mode, `esptool --chip esp32p4 --port <port>
+--after watchdog-reset chip-id` boots it back into the app without touching the
+BOOT button. Reading NVS with `esptool read-flash 0x9000 0x5000` still works
+when the console is unavailable.
 
 ---
 
@@ -182,7 +194,10 @@ G44 is configured `INPUT_PULLUP`, so wire the contact between **G44 and GND**.
   circuit. Use this if you want a cut wire to trigger a lockdown rather than go
   unnoticed.
 
-Debounce is 50 ms (`BUTTON_DEBOUNCE_MS`).
+Debounce is 50 ms (`BUTTON_DEBOUNCE_MS`). The state at boot is not taken from
+a read at init, which has been seen to read LOW (pressed) after a USB or
+watchdog reset; it settles after the first stable debounce window in `loop()`,
+and the lockdown takes no action of either kind until then.
 
 ---
 

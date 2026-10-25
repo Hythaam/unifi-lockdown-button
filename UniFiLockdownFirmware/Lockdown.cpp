@@ -313,6 +313,10 @@ void lockdownBegin() {
 }
 
 void lockdownTick() {
+  // No decision of either kind before the button has settled: acting on the
+  // unsettled boot reading could engage a phantom lockdown, or, with a snapshot
+  // on flash and the button genuinely still held, restore one that should stand.
+  if (!buttonStateKnown()) return;
   bool desired = buttonEngaged();
   // Lockdown wanted: settled only once the clearing pass has finished. Normal
   // wanted: settled only once no snapshot remains, so a PARTIAL engage (some

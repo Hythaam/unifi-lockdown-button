@@ -17,6 +17,11 @@ bool buttonEngaged();
 // Raw debounced hardware state, ignoring any override.
 bool buttonHardwareEngaged();
 
+// False from boot until the hardware input has been stable for one debounce
+// window in loop() (true at once if a simulation override is active). Until
+// then buttonEngaged() is not a real reading and nothing may act on it.
+bool buttonStateKnown();
+
 bool buttonOverrideActive();
 
 // test_lockdown_set / test_lockdown_lift.

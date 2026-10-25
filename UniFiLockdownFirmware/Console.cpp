@@ -187,7 +187,8 @@ void consolePrintStatus(Print &out) {
   out.printf("ethernet : %s\r\n", netStatusLine().c_str());
   out.printf("config   : %s\r\n", configStatusString().c_str());
   out.printf("button   : %s (source: %s, G%d, contact mode %s)\r\n",
-             buttonEngaged() ? "PRESSED" : "released", buttonSourceName(), PIN_BUTTON,
+             !buttonStateKnown() ? "settling" : buttonEngaged() ? "PRESSED" : "released",
+             buttonSourceName(), PIN_BUTTON,
              configGet(PARAM_BUTTON).c_str());
   out.printf("lockdown : %s\r\n", lockdownStateName());
   String controller = unifiBaseUrl();
