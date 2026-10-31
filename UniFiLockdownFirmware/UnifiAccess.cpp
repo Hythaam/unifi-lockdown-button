@@ -38,6 +38,18 @@ bool payloadSucceeded(JsonDocument &doc, String &message) {
   return false;
 }
 
+// Appended to HTTP failures for the statuses the controller refuses with, so
+// the log says what to check. A token missing a permission was answered 401 on
+// the live controller, although the API reference documents 403 for that.
+String httpHint(int code) {
+  if (code == 401 || code == 403) {
+    return " (token rejected or missing a permission; the lockdown needs Access Policy "
+           "edit and Locations edit)";
+  }
+  if (code == 429) return " (controller rate limit)";
+  return String();
+}
+
 }  // namespace
 
 String unifiBaseUrl() {
@@ -78,7 +90,8 @@ UnifiCallResult unifiFetchPolicies(JsonDocument &doc) {
   LOGD(kTag, "GET %s/access_policies", base.c_str());
   result.httpCode = http.GET();
   if (result.httpCode != 200) {
-    result.message = String("GET /access_policies returned HTTP ") + result.httpCode;
+    result.message = String("GET /access_policies returned HTTP ") + result.httpCode +
+                     httpHint(result.httpCode);
     http.end();
     return result;
   }
@@ -132,7 +145,7 @@ UnifiCallResult unifiFetchDoors(JsonDocument &doc) {
   LOGD(kTag, "GET %s/doors", base.c_str());
   result.httpCode = http.GET();
   if (result.httpCode != 200) {
-    result.message = String("GET /doors returned HTTP ") + result.httpCode;
+    result.message = String("GET /doors returned HTTP ") + result.httpCode + httpHint(result.httpCode);
     http.end();
     return result;
   }
@@ -144,6 +157,7 @@ UnifiCallResult unifiFetchDoors(JsonDocument &doc) {
   item["id"] = true;
   item["name"] = true;
   item["is_bind_hub"] = true;
+  item["door_lock_relay_status"] = true;
   DeserializationError err =
       deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
@@ -162,7 +176,65 @@ UnifiCallResult unifiFetchDoors(JsonDocument &doc) {
   return result;
 }
 
-UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType) {
+UnifiCallResult unifiGetDoorLockRule(const char *doorId, UnifiLockRule &out) {
+  UnifiCallResult result;
+  out = UnifiLockRule();
+  if (!doorId || !*doorId) {
+    result.message = "door has no id";
+    return result;
+  }
+
+  String base = unifiBaseUrl();
+  if (base.length() == 0) {
+    result.message = "controller host not configured";
+    return result;
+  }
+
+  String url = base + "/doors/" + doorId + "/lock_rule";
+  NetworkClientSecure client;
+  configureTls(client);
+
+  HTTPClient http;
+  http.setTimeout(UNIFI_HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(UNIFI_HTTP_TIMEOUT_MS);
+  if (!http.begin(client, url)) {
+    result.message = "could not open connection to " + url;
+    return result;
+  }
+  http.addHeader("Authorization", String("Bearer ") + configGet(PARAM_UNIFI_API_KEY));
+  http.addHeader("Accept", "application/json");
+
+  // Not logged on success: a lockdown re-reads every door's rule every
+  // LOCKDOWN_SUPERVISE_MS, which would otherwise roll the log over in hours.
+  result.httpCode = http.GET();
+  // getString() de-chunks, unlike the raw getStream() used for the lists.
+  String response = http.getString();
+  http.end();
+
+  if (result.httpCode != 200) {
+    result.message = String("GET /doors/") + doorId + "/lock_rule returned HTTP " +
+                     result.httpCode + httpHint(result.httpCode);
+    return result;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, response);
+  if (err) {
+    result.message = String("could not parse lock rule: ") + err.c_str();
+    return result;
+  }
+  if (!payloadSucceeded(doc, result.message)) return result;
+
+  // An idle door's response shape is undocumented; anything without a type is
+  // treated as "no rule, no active window".
+  out.type = doc["data"]["type"] | "";
+  out.endedTime = doc["data"]["ended_time"].as<uint32_t>();
+  result.ok = true;
+  return result;
+}
+
+UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType,
+                                     uint32_t intervalMinutes) {
   UnifiCallResult result;
   if (!doorId || !*doorId) {
     result.message = "door has no id";
@@ -190,15 +262,26 @@ UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType) {
   http.addHeader("Accept", "application/json");
   http.addHeader("Content-Type", "application/json");
 
-  String body = String("{\"type\":\"") + ruleType + "\"}";
-  LOGD(kTag, "PUT /doors/%s/lock_rule type=%s", doorId, ruleType);
+  JsonDocument bodyDoc;
+  bodyDoc["type"] = ruleType;
+  bool withInterval = intervalMinutes && strcmp(ruleType, "custom") == 0;
+  if (withInterval) bodyDoc["interval"] = intervalMinutes;
+  String body;
+  serializeJson(bodyDoc, body);
+
+  if (withInterval) {
+    LOGD(kTag, "PUT /doors/%s/lock_rule type=%s interval=%lu", doorId, ruleType,
+         static_cast<unsigned long>(intervalMinutes));
+  } else {
+    LOGD(kTag, "PUT /doors/%s/lock_rule type=%s", doorId, ruleType);
+  }
   result.httpCode = http.PUT(body);
   String response = http.getString();
   http.end();
 
   if (result.httpCode != 200) {
-    result.message =
-        String("PUT /doors/") + doorId + "/lock_rule returned HTTP " + result.httpCode;
+    result.message = String("PUT /doors/") + doorId + "/lock_rule " + ruleType +
+                     " returned HTTP " + result.httpCode + httpHint(result.httpCode);
     return result;
   }
 
@@ -233,7 +316,10 @@ UnifiCallResult unifiPutPolicyResources(JsonObjectConst policy, JsonArrayConst r
   // Sending "resources" is silently ignored: the policy is stored with no
   // resources and the call still returns SUCCESS. That drops the doors from
   // every restored policy while looking like it worked. Verified on a live
-  // UDM-Pro (2026-09): "resource" persists, "resources" clears.
+  // UDM-Pro (2026-09): "resource" persists, "resources" clears. The reference
+  // (§5.3) says an omitted field leaves the policy unchanged, which is not what
+  // happened, so the full array is always sent. scripts/restore-policies.sh
+  // reads its writes back for the same reason.
   JsonArray outResources = bodyDoc["resource"].to<JsonArray>();
   for (JsonVariantConst item : resources) outResources.add(item);
 
@@ -261,7 +347,8 @@ UnifiCallResult unifiPutPolicyResources(JsonObjectConst policy, JsonArrayConst r
   http.end();
 
   if (result.httpCode != 200) {
-    result.message = String("PUT /access_policies/") + id + " returned HTTP " + result.httpCode;
+    result.message = String("PUT /access_policies/") + id + " returned HTTP " + result.httpCode +
+                     httpHint(result.httpCode);
     return result;
   }
 

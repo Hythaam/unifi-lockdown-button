@@ -1,16 +1,26 @@
 # UniFi Access Lockdown Controller — M5Stack M5UnitPoEP4
 
 A wired button on **G44** puts UniFi Access into lockdown. While the button is
-held, every hub-bound door is force-locked (`lock_rule: keep_lock`) — this
-overrides door **unlock schedules**, which ignore badge policies entirely and
-would otherwise leave scheduled-open doors standing open during a lockdown
-(verified on a live UDM-Pro) — and every access policy except the configured
-exempt policies has its door / door-group resources cleared. Force-locked
-doors still honour valid badges, so exempt policy holders keep access. When
-the button is released the policy resources are written back from a snapshot
-taken at the moment of engagement and every door is returned to its
-configured schedule (`lock_rule: reset` — note this also discards any manual
-lock rule an operator had set before the lockdown).
+held:
+
+- **Open doors are locked.** A door on an unlock schedule ignores badge
+  policies entirely, so clearing policies alone would leave it standing open.
+  Every hub-bound door's lock rule is read, and a door in an unlock window, on
+  a timed unlock or set to keep-unlocked gets `lock_rule: lock_now`, which ends
+  that and returns the door to normal badge operation. A window that opens
+  later in the lockdown is ended again within about 30 seconds.
+- **Only the exempt policies still open doors.** Every access policy except
+  the configured exempt policies has its door / door-group resources cleared.
+
+When the button is released the policies are written back from a snapshot,
+and each door the lockdown locked is put back the way it would have been: a
+door whose unlock window is still running is reopened for the rest of it
+(`lock_rule: custom`), a keep-unlocked rule is reinstated, and the rest are
+left to their schedules. The schedules themselves are never modified.
+
+`keep_lock` and UniFi's own emergency lockdown were both tried first; both
+refuse *every* badge, exempt ones included. See
+[What we learned about the UniFi Access API](#what-we-learned-about-the-unifi-access-api).
 
 Everything is driven from the USB serial console. Configuration and logs live in
 flash and survive power cycles.
@@ -33,6 +43,11 @@ flash and survive power cycles.
 | `Console.{h,cpp}` | Serial command parser and help output |
 | `../scripts/setup-arduino-cli.sh` | Installs arduino-cli, the esp32 core and ArduinoJson |
 | `../scripts/build.sh` | Compiles and/or uploads from the command line |
+| `../scripts/backup-policies.sh` | Read-only backup of every access policy |
+| `../scripts/backup-doors.sh` | Read-only backup of every door and its current lock rule |
+| `../scripts/restore-policies.sh` | Restores policy door bindings from a backup without the device; dry run unless `--commit` |
+| `../scripts/door-rule.sh` | Shows or sets the lock rule on one door, for testing what a rule does |
+| `../scripts/set-device-token.sh` | Writes the API token from the macOS Keychain onto the device |
 
 Arduino requires a sketch's `.ino` file to be named after its containing
 folder, so the sketch file is `UniFiLockdownFirmware.ino`, not
@@ -72,13 +87,23 @@ arrays back. That preserves the policies themselves, their names and their
 schedules; only the door bindings move. If your controller models this
 differently, `UnifiAccess.cpp` is the only file that needs to change.
 
-**3. API endpoints.** The client uses
-`GET /api/v1/developer/access_policies`,
-`PUT /api/v1/developer/access_policies/{id}`,
-`GET /api/v1/developer/doors` and
-`PUT /api/v1/developer/doors/{id}/lock_rule` on port 12445. Confirm these
-against the API docs for your controller version before trusting the device with
-a live door. Run `test_lockdown_set` on a lab controller first.
+**3. API endpoints and token.** The client uses these, on port 12445, with
+the permission each needs according to the UniFi Access API reference:
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/developer/access_policies` | `view:policy` |
+| `PUT /api/v1/developer/access_policies/{id}` | `edit:policy` |
+| `GET /api/v1/developer/doors` | `view:space` |
+| `GET /api/v1/developer/doors/{id}/lock_rule` | `view:space` |
+| `PUT /api/v1/developer/doors/{id}/lock_rule` | `edit:space` |
+
+In the UniFi Access token dialog that is **Access Policy (edit)** and
+**Locations (edit)**: "space" in the reference is "Locations" in the UI.
+Nothing else is needed. A token's permissions cannot be changed after it is
+created, so a token missing one has to be replaced. Lock-rule calls need UniFi
+Access 1.24.6 or newer. Before trusting the device with live doors, work through
+[Validating on the live controller](#validating-on-the-live-controller).
 
 **4. Why the log is rotating files, not a ring buffer (fixed; do not undo).**
 `Logger.cpp` originally implemented the log as random-access `seek()` +
@@ -217,7 +242,7 @@ config set lockdown_exempt_policy_ids 6b1f2c40-0e4a-4a11-9d0e-2f7a9c5b1234,9c0d1
 | `unifi_ip` | Controller IPv4 address |
 | `unifi_hostname` | Controller DNS name |
 | `unifi_use_hostname` | `true` to address by hostname, `false` (default) to use the IP |
-| `unifi_api_key` | UniFi Access API token |
+| `unifi_api_key` | UniFi Access API token, with Access Policy (edit) and Locations (edit) |
 | `lockdown_exempt_policy_ids` | Comma-separated policies left in force during a lockdown |
 
 Every policy that is *not* on the exempt list is cleared, so the list must name
@@ -252,7 +277,7 @@ sits somewhere physically accessible.
 | Command | Behaviour |
 | --- | --- |
 | `help`, `?` | Status + command list + parameter summary + whether config is complete |
-| `status` | Status block only |
+| `status` | Status block only, including how many doors a lockdown is holding |
 | `policies` | Lists every controller access policy: ID, name, door-binding count, and whether it is exempt |
 | `getlogs` | Streams every retained log file, oldest line first |
 | `clearlogs` | Deletes every retained log file |
@@ -293,37 +318,176 @@ only the two you specified wired up.
 
 ## What happens on a press
 
-1. `GET /access_policies`, filtered down to `id`, `name`, `schedule_id` and
-   `resources` so a controller with many policies does not exhaust RAM.
-2. **Safety check** — every ID in `lockdown_exempt_policy_ids` must be among the
-   returned policies, and the list must name at least one. Otherwise nothing is
-   cleared: a typo there would strip a policy meant to survive and leave nobody
-   with door access. The failure is logged and retried.
-3. The full policy list is written to `/policies.json` (via a temp file and
-   rename, so a power cut cannot leave a half-written snapshot).
-4. Each policy except the exempt ones is `PUT` back with an empty
-   `resources` array.
+1. **Doors.** The hub-bound door list is kept cached, refreshed every 10
+   minutes (`DOOR_CACHE_REFRESH_MS`), so a press starts on doors at once
+   instead of waiting 2–6 s for `GET /doors`. Each door is handled on a pool of
+   up to 4 worker tasks (`UNIFI_DOOR_WORKERS`), doors that were unlocked when
+   the list was fetched going first:
+   - `GET /doors/{id}/lock_rule`.
+   - If the door is open (`schedule`, `custom` or `keep_unlock`), the door, that
+     rule and when it was due to end go into the door snapshot in NVS
+     **before** the door is touched.
+   - `lock_now`, then the rule is read back. A door still open (what `lock_now`
+     does to `keep_unlock` is undocumented) is `reset`, which drops its rule,
+     and locked again.
+   - A door whose rule cannot be read is locked anyway, with nothing recorded
+     to reopen.
 
-On release, the snapshot is read back, each policy is `PUT` with its original
-`resources`, and the snapshot file is deleted.
+   Doors already locked are left alone: who can badge through them is now
+   purely a matter of policy.
+2. **Policies**, as before. `GET /access_policies` is filtered to `id`, `name`,
+   `schedule_id` and `resources`; every ID in `lockdown_exempt_policy_ids` must
+   be among the results (otherwise no policy is cleared, since a typo there
+   would strip a policy meant to survive); the list is written to
+   `/policies.json` via a temp file and rename; then each non-exempt policy is
+   `PUT` back with an empty `resource` array.
+3. **While the lockdown holds**, every door is re-read every 30 s
+   (`LOCKDOWN_SUPERVISE_MS`). A door that has entered a new unlock window is
+   locked again, and its reopen time moves to the end of that window. A
+   `custom` or `keep_unlock` rule that a *person* sets during the lockdown, an
+   admin letting responders in for instance, is left alone and logged once.
 
-**The snapshot file is the source of truth for "this device has modified the
-controller".** It persists across reboots, so:
+A failure on one door stops neither the other doors nor the policies. The
+engage is retried with backoff (5 s, 10 s, 30 s, then 60 s) until everything
+holds, and `status` reports `PARTIAL` meanwhile. Lock calls take 6–7 s each on
+the live controller, so one at a time 21 doors took 96 s; four in parallel
+should take about a quarter of that if the controller handles them
+concurrently, and the open doors are always first.
 
-- Power loss mid-lockdown, then reboot with the button still held → the snapshot
-  is reused, not overwritten, and the clearing pass is re-run.
+**On release**, the policies are restored from `/policies.json`, then each door
+in the door snapshot is put back, on the same worker pool:
+
+- a rule set during the lockdown (`keep_lock`, `custom`, `keep_unlock`) stands;
+- a recorded `keep_unlock` is put back;
+- a door whose unlock window, or timed unlock, is still running is reopened
+  with `custom` for the minutes left, rounded down. It locks when its window
+  would have ended, and later windows run as configured. If the controller
+  refuses that long an unlock, 8 hours is tried instead
+  (`UNIFI_CUSTOM_UNLOCK_FALLBACK_MIN`); the rule is read back and a shortened
+  unlock is logged. A recorded window end more than 24 hours away
+  (`UNIFI_REOPEN_MAX_MIN`) is not trusted, and the door stays locked;
+- anything else is left locked, to its schedule.
+
+If the device clock has not been set by SNTP a door is left locked rather than
+reopened for a guessed time.
+
+**Two snapshots are the source of truth for "this device has modified the
+controller"**, and both persist across reboots: `/policies.json` on LittleFS,
+and the door list under `lockdownst/doorsnap` in NVS. So:
+
+- Power loss mid-lockdown, then reboot with the button still held → the
+  snapshots are reused, not overwritten, and a door pass runs straight away.
 - Power loss mid-lockdown, then reboot with the button released → the policies
-  are restored automatically once the link is up.
-- A failed API call part-way through a transition leaves the snapshot in place
-  and retries with backoff (5 s, 10 s, 30 s, then 60 s), so a controller reboot
-  or a flapping link does not strand the doors.
+  are restored and the doors put back once the link is up.
+- A failed API call part-way through a transition leaves the snapshots in place
+  and retries with backoff, so a controller reboot or a flapping link does not
+  strand the doors.
 - Releasing the button restores whenever *any* snapshot exists, even if the
-  clearing pass never finished. A half-engaged lockdown is always rolled back
-  rather than left with some policies cleared.
+  engage never finished.
 
-`status` reports `PARTIAL` while a transition is incomplete. If the snapshot
-itself ever becomes unreadable the device refuses to delete it and says so — the
-policies then have to be restored by hand from `/policies.json`.
+If `/policies.json` becomes unreadable the device refuses to delete it and says
+so; the policies then have to be restored by hand, e.g. with
+`scripts/restore-policies.sh`. If the door snapshot becomes unreadable the
+locked doors stay locked until their next window, which fails secure.
+
+**Upgrading from 1.1.x mid-lockdown.** 1.1.x put every door on `keep_lock` and
+kept no door snapshot. A policy snapshot without a door snapshot is taken to
+mean exactly that, and on release every door on `keep_lock` is `reset`, as
+1.1.x would have done. Flash only while `status` shows `NORMAL` all the same.
+
+---
+
+## What we learned about the UniFi Access API
+
+Section numbers refer to the UniFi Access API reference (change log through
+v4.2.16). "Observed" means seen on the live UDM-Pro.
+
+| Finding | Source |
+| --- | --- |
+| The policy write body's field is `resource` (singular); GET returns `resources`. Sending `resources` stored the policy with **no doors** and still returned SUCCESS. | Observed 2026-09. §5.3 says an omitted field leaves a policy unchanged, which is not what happened |
+| List endpoints answer chunked HTTP/1.1, which the streaming JSON parser cannot read, so they are requested as HTTP/1.0 | Observed |
+| `keep_lock` holds a door locked and refuses **every** badge, exempt ones included | Observed 2026-10. §7.10 only says it sets "keep locked" |
+| The emergency lockdown (`PUT /doors/settings/emergency`) covers every door and also refuses exempt badges; nobody can be exempted from it | Observed 2026-10; §7.12 |
+| `lock_now` ends an active unlock window and any temporary unlock; `lock_early` ends only the window; `reset` ends a temporary unlock and does not apply to `lock_early`; `custom` unlocks for `interval` minutes | §7.10 |
+| `GET /doors/{id}/lock_rule` returns the current rule (`schedule` meaning "in an unlock window now", `keep_lock`, `keep_unlock`, `custom`, `lock_early`) and its `ended_time` | §7.11 |
+| No endpoint reads or writes door unlock schedules; the schedule endpoints are for access-policy schedules | §5.13–5.18 |
+| No call sets a lock rule on several doors at once | §7.10 |
+| Lock-rule PUTs took 6–7 s each against ~0.3 s for policy PUTs; 21 doors one at a time took 96 s | Observed |
+| A token missing a permission got HTTP 401; the reference documents 403 | Observed |
+| Tokens are 22 characters, and their permissions cannot be edited after creation | Observed; reference examples |
+
+---
+
+## Validating on the live controller
+
+These are assumptions the firmware makes that the reference does not settle.
+Test them with an empty building, on one door at a time with
+`scripts/door-rule.sh`, an exempt badge and a non-exempt badge, before relying
+on the button:
+
+1. **`ended_time` on a `schedule` rule is the end of the current window.** The
+   reopen time on release is computed from it. Read a door mid-window and
+   compare with its configured schedule.
+2. **After `lock_now` mid-window**, the door locks, the exempt badge opens it,
+   the non-exempt badge is refused once its policy is cleared, and the next
+   window still unlocks the door.
+3. **`custom` reopens a door that `lock_now` locked**, and the door locks again
+   when the interval runs out.
+4. **`lock_now` on a `keep_unlock` door.** The firmware copes either way (it
+   resets and retries), but the answer belongs in the table above.
+5. **Parallel lock calls overlap on the controller.** Compare the `door pass:
+   ... in N ms` log line with 6–7 s times the number of doors locked.
+6. **What `GET lock_rule` returns for a door with no rule and no window.** The
+   firmware treats anything without a recognised open type as locked.
+7. **The longest `custom` unlock the controller accepts.** The firmware asks
+   for the whole rest of a window and falls back to 8 hours if refused; try
+   `door-rule.sh <door> custom 600` and check the `ended_time` it reports.
+
+"Back to normal" on release means: policies exactly as they were, schedules
+never touched, and every door the lockdown locked behaving as its schedule
+says. A reopened door shows `custom` rather than `schedule` in
+`GET lock_rule` until its window would have ended, because the API has no way
+to cancel the `lock_now` early-lock; after that it is back on its schedule.
+
+Doors on a **"first person in"** schedule need a decision: reopening one with
+`custom` on release skips waiting for the designated person to badge in.
+
+---
+
+## Tools and backups
+
+All scripts read the token from `$UNIFI_TOKEN` and never put it on a command
+line. Keeping it in the macOS Keychain avoids typing it, and keeps it out of
+shell history:
+
+```bash
+security add-generic-password -U -a "$USER" -s unifi-access-token -w
+export UNIFI_TOKEN=$(security find-generic-password -a "$USER" -s unifi-access-token -w)
+```
+
+Before any lockdown test, take both backups, then dry-run the restore against
+the fresh policy backup. It should report `0 of N policies differ`, which
+proves the token, the connection and the comparison all work:
+
+```bash
+./scripts/backup-policies.sh && ./scripts/backup-doors.sh
+./scripts/restore-policies.sh policy-backup-YYYYMMDD.json
+```
+
+After the test, run the same dry run. Add `--commit` only if it shows
+differences: it rewrites just the policies that differ and reads each one back,
+because the controller has returned SUCCESS while storing nothing.
+
+`scripts/set-device-token.sh` writes the Keychain token onto the device over a
+console connection that does not reset the board, masking the console's echo.
+Backup files hold the building's real door and policy IDs and are
+git-ignored.
+
+**If the device has link but never gets an address:** it sends DHCP Discovers
+that reach the LAN, yet no offer comes back. This happened here because the
+gateway was still filtering the factory MAC after a deliberate block, with no
+trace of it in the UniFi client list. A build presenting a locally administered
+MAC (branch `test/mac-override`) got an address at once.
 
 ---
 
@@ -336,8 +500,8 @@ Rotation happens on a flush boundary, so a line is never split across files.
 
 Logged events: button edges (hardware and simulated), link up/down and DHCP
 lease, every configuration change (parameter name only, for secrets), every
-lockdown transition with policy counts, and every API failure with the HTTP
-status.
+lockdown transition with policy counts, every door locked or put back and why,
+and every API failure with the HTTP status.
 
 Writes are staged in a 4 KB RAM buffer and flushed every 5 seconds or when the
 buffer is half full, which keeps flash wear down; `getlogs` flushes first, so it
@@ -352,12 +516,16 @@ always shows everything. At most ~5 seconds of log is lost in a hard crash.
   the controller that is a reasonable trade; if this crosses any untrusted
   segment, pin the controller CA with `client.setCACert()` instead and add a
   parameter to carry it.
-- **Least privilege.** Scope the API token to access-policy read/write if your
-  controller version supports scoped tokens.
-- **Blocking HTTP.** API calls block `loop()` for up to 15 s each. The LED
-  pattern and the console pause during a transition. With a handful of policies
-  this is not noticeable; with hundreds it will be, and the transition would
-  want to move to a task on the second core.
+- **Least privilege.** Create the token with Access Policy (edit) and
+  Locations (edit) only. Locations (edit) also allows unlocking any door
+  remotely, and the token sits unencrypted in NVS (see Configuration), so
+  physical access to the device is access to every door.
+- **Blocking work.** Transitions run on the loop task; only the door calls are
+  spread over worker tasks. The LED and the console pause for the length of a
+  transition, and while a lockdown holds, for the door re-check every 30 s
+  (21 reads over 4 workers, a few seconds). The background door-list refresh
+  pauses them for 2–6 s every 10 minutes. The button is read again as soon as
+  each of these finishes.
 - No PHI or PII is stored on the device. The snapshot holds policy IDs, policy
   names and door/door-group IDs only — no user records. If your policy names
   embed personal information, treat `/policies.json` and `/logs` as

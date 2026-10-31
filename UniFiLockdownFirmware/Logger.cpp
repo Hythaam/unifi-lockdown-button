@@ -2,6 +2,8 @@
 
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <stdarg.h>
 #include <time.h>
 
@@ -30,6 +32,23 @@ uint8_t g_stage[kStageSize];
 size_t g_stageLen = 0;
 uint32_t g_lastFlushMs = 0;
 uint32_t g_bootId = 0;
+
+// Lockdown door calls run on worker tasks that log, so every entry point that
+// touches the stage buffer or the tail file holds this. Recursive because
+// logPrintf can call logFlush. Created on first use, which is in setup()
+// before any worker exists.
+SemaphoreHandle_t g_lock = nullptr;
+
+class LogLock {
+ public:
+  LogLock() {
+    if (!g_lock) g_lock = xSemaphoreCreateRecursiveMutex();
+    if (g_lock) xSemaphoreTakeRecursive(g_lock, portMAX_DELAY);
+  }
+  ~LogLock() {
+    if (g_lock) xSemaphoreGiveRecursive(g_lock);
+  }
+};
 
 const char *levelName(LogLevel level) {
   switch (level) {
@@ -178,6 +197,7 @@ void logBegin() {
 }
 
 void logPrintf(LogLevel level, const char *tag, const char *fmt, ...) {
+  LogLock lock;
   char prefix[72];
   stampPrefix(prefix, sizeof(prefix), level, tag);
 
@@ -207,6 +227,7 @@ void logPrintf(LogLevel level, const char *tag, const char *fmt, ...) {
 }
 
 void logFlush() {
+  LogLock lock;
   if (!g_ready || g_stageLen == 0) return;
 
   if (ensureRoom(g_stageLen)) {
@@ -225,6 +246,7 @@ void logTick() {
 }
 
 size_t logUsedBytes() {
+  LogLock lock;
   if (!g_ready) return 0;
   size_t total = g_tailBytes;
   for (uint32_t i = g_oldest; i < g_newest; i++) {
@@ -241,6 +263,7 @@ size_t logUsedBytes() {
 uint32_t logBootId() { return g_bootId; }
 
 void logDumpTo(Print &out) {
+  LogLock lock;
   logFlush();
   if (!g_ready) {
     out.println(F("(persistent log unavailable - filesystem not mounted)"));
@@ -261,6 +284,7 @@ void logDumpTo(Print &out) {
 }
 
 void logClear() {
+  LogLock lock;
   if (!g_ready) return;
   g_stageLen = 0;
   g_tail.close();

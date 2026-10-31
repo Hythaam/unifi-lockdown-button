@@ -1,9 +1,12 @@
 // Lockdown.h - drives the controller between normal and lockdown states.
 //
-// The snapshot file on flash is the source of truth for "the controller has
-// been modified by this device". Its presence survives a power cycle, so a
-// reboot in the middle of a lockdown still restores the original policies once
-// the button is released.
+// Two snapshots together are the source of truth for "the controller has been
+// modified by this device", and both survive a power cycle:
+//   /policies.json (LittleFS)     every policy's door bindings before clearing
+//   lockdownst/doorsnap (NVS)     each door the lockdown locked, the rule it
+//                                 was on and when that would have ended
+// A reboot in the middle of a lockdown therefore still restores the policies
+// and reopens the right doors once the button is released.
 
 #pragma once
 
@@ -11,7 +14,7 @@
 
 enum LockdownState {
   LOCKDOWN_NORMAL,      // no snapshot on flash, nothing to undo
-  LOCKDOWN_ENGAGED,     // snapshot taken, all non-lockdown policies cleared
+  LOCKDOWN_ENGAGED,     // open doors locked, all non-exempt policies cleared
   LOCKDOWN_PARTIAL,     // snapshot exists but the last transition did not finish
   LOCKDOWN_WAITING,     // a transition is wanted but config or link is missing
 };
@@ -26,4 +29,7 @@ bool lockdownIsExempt(const char *policyId);
 LockdownState lockdownCurrentState();
 const char *lockdownStateName();
 String lockdownLastError();
+
+// "N held locked by the lockdown, ..." while a door snapshot exists, else empty.
+String lockdownDoorSummary();
 uint32_t lockdownFailedAttempts();

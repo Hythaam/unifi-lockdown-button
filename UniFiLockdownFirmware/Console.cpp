@@ -191,6 +191,8 @@ void consolePrintStatus(Print &out) {
              buttonSourceName(), PIN_BUTTON,
              configGet(PARAM_BUTTON).c_str());
   out.printf("lockdown : %s\r\n", lockdownStateName());
+  String doors = lockdownDoorSummary();
+  if (doors.length()) out.printf("doors    : %s\r\n", doors.c_str());
   String controller = unifiBaseUrl();
   out.printf("api base : %s\r\n", controller.length() ? controller.c_str() : "<not configured>");
   String err = lockdownLastError();

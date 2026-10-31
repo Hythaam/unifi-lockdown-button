@@ -36,9 +36,10 @@ const ParamDef kParams[PARAM_COUNT] = {
      "false", "false", PT_BOOL, "true,false", false},
 
     {"unifi_api_key", "api_key",
-     "UniFi Access API token (Settings > General > Advanced > API Token). "
+     "UniFi Access API token (Settings > General > Advanced > API Token), "
+     "created with the Access Policy (edit) and Locations (edit) permissions. "
      "Stored in NVS and never echoed back or written to the log.",
-     "<48-character token from the UniFi Access console>", "", PT_STRING,
+     "<22-character token from the UniFi Access console>", "", PT_STRING,
      nullptr, true},
 
     {"lockdown_exempt_policy_ids", "ld_policy",
