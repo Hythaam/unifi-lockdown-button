@@ -91,8 +91,9 @@
 // The full remaining time is requested. The UniFi Access API reference gives no
 // maximum for a "custom" unlock; 8 hours, the fallback if the controller
 // refuses a longer one, is the limit third-party documentation for the same
-// API states (Home Assistant's UniFi Access integration - not used here). A recorded window end
-// more than UNIFI_REOPEN_MAX_MIN away is not trusted and the door stays locked.
+// API states (Home Assistant's UniFi Access integration - not used here). A
+// recorded window end more than UNIFI_REOPEN_MAX_MIN away is not trusted and
+// the door stays locked.
 #define UNIFI_CUSTOM_UNLOCK_FALLBACK_MIN 480
 #define UNIFI_REOPEN_MAX_MIN (24 * 60)
 
