@@ -142,7 +142,8 @@ UnifiCallResult unifiFetchDoors(JsonDocument &doc) {
   http.addHeader("Authorization", String("Bearer ") + configGet(PARAM_UNIFI_API_KEY));
   http.addHeader("Accept", "application/json");
 
-  LOGD(kTag, "GET %s/doors", base.c_str());
+  // Not logged on success: the door list is refreshed every minute in the
+  // background, which would otherwise roll the log over in days.
   result.httpCode = http.GET();
   if (result.httpCode != 200) {
     result.message = String("GET /doors returned HTTP ") + result.httpCode + httpHint(result.httpCode);

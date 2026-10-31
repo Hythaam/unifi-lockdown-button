@@ -348,18 +348,27 @@ only the two you specified wired up.
    must be among the results, with at least one listed. Otherwise **nothing is
    changed** — no door locked, no policy cleared — since a typo there would
    strip a policy meant to survive. The failure is logged and retried.
-2. **Doors.** The hub-bound door list is kept cached, refreshed every 10
-   minutes (`DOOR_CACHE_REFRESH_MS`), so a press starts on doors at once
-   instead of waiting 2–6 s for `GET /doors`. Each door is handled on a pool of
-   up to 4 worker tasks (`UNIFI_DOOR_WORKERS`), doors that were unlocked when
-   the list was fetched going first:
+2. **Doors and policies, at the same time.** The policy list fetched for the
+   safety check is written to `/policies.json` (temp file and rename), then
+   every door and every non-exempt policy is handled on one pool of up to 8
+   worker tasks (`UNIFI_DOOR_WORKERS`, fewer if free heap is short). Doors
+   that were unlocked when the door list was last fetched go first, then the
+   policies, then the remaining doors. Both sides only take access away, so
+   running them together is safe and the press takes as long as the slower
+   side rather than both.
+
+   The hub-bound door list, with each door's relay state, is refreshed every
+   60 s (`DOOR_CACHE_REFRESH_MS`) on a background task, so a press neither
+   waits 2–6 s for `GET /doors` nor stalls behind a refresh. For each door:
    - `GET /doors/{id}/lock_rule`.
    - If the door is open (`schedule`, `custom` or `keep_unlock`), the door, that
      rule and when it was due to end go into the door snapshot in NVS
      **before** the door is touched. A `schedule` door also has its relay read
      (`GET /doors/{id}`): one still locked inside its window (a "first person
      in" schedule waiting for its badge) is not open and is left alone, so the
-     lift never unlocks it.
+     lift never unlocks it. On the press itself that read is skipped for a
+     door the door list showed unlocked less than 90 s ago
+     (`DOOR_RELAY_TRUST_MS`).
    - `lock_now`, then the rule is read back. A door still open (what `lock_now`
      does to `keep_unlock` is undocumented) is `reset`, which drops its rule,
      and locked again.
@@ -368,11 +377,10 @@ only the two you specified wired up.
 
    Doors already locked are left alone: who can badge through them is now
    purely a matter of policy.
-3. **Policies.** The list fetched for the safety check is written to
-   `/policies.json` via a temp file and rename, then each non-exempt policy is
-   `PUT` back with an empty `resource` array.
-4. **While the lockdown holds**, every door is re-read every 30 s
-   (`LOCKDOWN_SUPERVISE_MS`). A door that has entered a new unlock window is
+   - Each non-exempt policy is `PUT` back with an empty `resource` array.
+3. **While the lockdown holds**, every door is re-read every 30 s
+   (`LOCKDOWN_SUPERVISE_MS`). A release stops that re-check at once instead
+   of waiting for it to finish. A door that has entered a new unlock window is
    locked again, and its reopen time moves to the end of that window. A
    `custom` or `keep_unlock` rule that a *person* sets during the lockdown, an
    admin letting responders in for instance, is left alone and logged once.
@@ -380,17 +388,19 @@ only the two you specified wired up.
 Past the safety check, a failure on one door stops neither the other doors
 nor the policies. The
 engage is retried with backoff (5 s, 10 s, 30 s, then 60 s) until everything
-holds, and `status` reports `PARTIAL` meanwhile. Lock calls take 6–7 s each on
-the live controller, so one at a time 21 doors took 96 s; four in parallel
-should take about a quarter of that if the controller handles them
-concurrently, and the open doors are always first.
+holds, and `status` reports `PARTIAL` meanwhile. Lock calls take 1–7 s each on
+the live controller depending on the door hub; one at a time, 21 doors took
+114 s (2026-10-25). With doors checked four at a time and policies cleared
+afterwards, the 2026-10-31 press took 19 s, the last open door locked 11 s in.
+The log's `LOCKDOWN ENGAGED in N ms` and `LOCKDOWN LIFTED in N ms` lines give
+the time for each transition.
 
-**On release**, the policies are restored from `/policies.json` and then
-**read back**: the snapshot is deleted only once every non-exempt policy's door
-bindings match it, since the controller has acknowledged a write with SUCCESS
-while storing nothing. A mismatch keeps the snapshot and the restore is
-retried. Then each door in the door snapshot is put back, on the same worker
-pool:
+**On release**, the doors in the door snapshot and the policies in
+`/policies.json` are put back together, on the same worker pool, door calls
+first. The policies are then **read back**: the snapshot is deleted only once
+every non-exempt policy's door bindings match it, since the controller has
+acknowledged a write with SUCCESS while storing nothing. A mismatch keeps the
+snapshot and the restore is retried. Each door is put back like this:
 
 - a rule set during the lockdown (`keep_lock`, `custom`, `keep_unlock`) stands;
 - a recorded `keep_unlock` is put back;
@@ -558,12 +568,17 @@ always shows everything. At most ~5 seconds of log is lost in a hard crash.
   Locations (edit) only. Locations (edit) also allows unlocking any door
   remotely, and the token sits unencrypted in NVS (see Configuration), so
   physical access to the device is access to every door.
-- **Blocking work.** Transitions run on the loop task; only the door calls are
-  spread over worker tasks. The LED and the console pause for the length of a
-  transition, and while a lockdown holds, for the door re-check every 30 s
-  (21 reads over 4 workers, a few seconds). The background door-list refresh
-  pauses them for 2–6 s every 10 minutes. The button is read again as soon as
-  each of these finishes.
+- **Blocking work.** Transitions run on the loop task; the door and policy
+  calls are spread over worker tasks. The LED and the console pause for the
+  length of a transition, and while a lockdown holds, for the door re-check
+  every 30 s (21 reads over up to 8 workers). The button is still read during
+  that re-check, and a release ends it early. The door-list refresh runs on
+  its own task and pauses nothing.
+- **USB serial.** With USB plugged into a computer that is not reading the
+  port, a serial write blocks for about 2 s, which on 2026-10-31 made every log
+  line cost ~6 s and stretched a release to almost 3 minutes. The log's serial
+  echo is now skipped whenever it would block; the flash log keeps every
+  line.
 - No PHI or PII is stored on the device. The snapshot holds policy IDs, policy
   names and door/door-group IDs only — no user records. If your policy names
   embed personal information, treat `/policies.json` and `/logs` as

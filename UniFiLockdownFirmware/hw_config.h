@@ -11,7 +11,7 @@
 #include <Arduino.h>
 
 #define FW_NAME "UniFi Access Lockdown Controller"
-#define FW_VERSION "1.2.0"
+#define FW_VERSION "1.3.0"
 
 // ---------------------------------------------------------------- VERIFY ----
 
@@ -70,12 +70,13 @@
 #define UNIFI_API_BASE_PATH "/api/v1/developer"
 #define UNIFI_HTTP_TIMEOUT_MS 15000
 
-// Door lock-rule calls take 6-7 s each on the live controller (policy calls
-// take ~0.3 s), so a lockdown issues them from a pool of worker tasks. Each
-// in-flight call holds a TLS session, budgeted at UNIFI_TLS_HEAP_BYTES, and the
-// pool shrinks to what free heap allows. A worker's stack carries an mbedTLS
-// handshake plus HTTPClient.
-#define UNIFI_DOOR_WORKERS 4
+// Door lock-rule calls take 1-7 s each on the live controller (policy calls
+// take ~0.3 s), so a lockdown issues them, and the policy writes, from a pool
+// of worker tasks. Each in-flight call holds a TLS session, budgeted at
+// UNIFI_TLS_HEAP_BYTES, and the pool shrinks to what free heap allows (logged
+// once when it does). A worker's stack carries an mbedTLS handshake plus
+// HTTPClient.
+#define UNIFI_DOOR_WORKERS 8
 #define UNIFI_DOOR_WORKER_STACK 12288
 #define UNIFI_TLS_HEAP_BYTES (56UL * 1024UL)
 
@@ -83,9 +84,12 @@
 // schedule window that opens mid-lockdown is ended again.
 #define LOCKDOWN_SUPERVISE_MS 30000UL
 
-// Hub-bound door list, refreshed in the background so a press does not wait
-// on GET /doors (2-6 s measured) before its first lock call.
-#define DOOR_CACHE_REFRESH_MS (10UL * 60UL * 1000UL)
+// Hub-bound door list with each door's relay state, refreshed on a background
+// task so a press does not wait on GET /doors (2-6 s measured) and knows which
+// doors are open. A press within DOOR_RELAY_TRUST_MS of the last refresh skips
+// the per-door relay read for a door the list shows unlocked.
+#define DOOR_CACHE_REFRESH_MS 60000UL
+#define DOOR_RELAY_TRUST_MS 90000UL
 
 // Reopening a door whose unlock window is still running when a lockdown lifts.
 // The full remaining time is requested. The UniFi Access API reference gives no

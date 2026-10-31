@@ -89,25 +89,24 @@ struct CachedDoor {
 };
 
 // Refreshed in the background (see housekeeping) so a press goes straight to
-// its first lock call instead of waiting on GET /doors. Only the loop task
-// writes it, and never while door workers are running.
+// its first lock call instead of waiting on GET /doors, and knows which doors
+// are open right now. Only the loop task writes it, and never while door
+// workers are running.
 std::vector<CachedDoor> g_doorCache;
 bool g_doorCacheValid = false;
 bool g_doorCacheTried = false;
 uint32_t g_doorCacheMs = 0;
 uint32_t g_doorCacheAttemptMs = 0;
 
-bool refreshDoorCache(String &why) {
-  g_doorCacheTried = true;
-  g_doorCacheAttemptMs = millis();
+bool fetchDoorList(std::vector<CachedDoor> &out, uint32_t &noHub, String &why) {
   JsonDocument doc;
   UnifiCallResult r = unifiFetchDoors(doc);
   if (!r.ok) {
     why = String("could not fetch doors: ") + r.message;
     return false;
   }
-  std::vector<CachedDoor> fresh;
-  uint32_t noHub = 0;
+  out.clear();
+  noHub = 0;
   for (JsonObjectConst door : doc["data"].as<JsonArrayConst>()) {
     // A door without a hub has nothing to drive.
     if (!(door["is_bind_hub"] | false)) {
@@ -118,16 +117,81 @@ bool refreshDoorCache(String &why) {
     d.id = door["id"] | "";
     d.name = door["name"] | "?";
     d.unlocked = strcmp(door["door_lock_relay_status"] | "", "unlock") == 0;
-    if (d.id.length()) fresh.push_back(d);
+    if (d.id.length()) out.push_back(d);
   }
+  return true;
+}
+
+void adoptDoorList(std::vector<CachedDoor> &fresh, uint32_t noHub, uint32_t fetchedMs) {
   if (!g_doorCacheValid || fresh.size() != g_doorCache.size()) {
     LOGI(kTag, "door list: %u hub-bound doors (%lu without a hub ignored)", fresh.size(),
          static_cast<unsigned long>(noHub));
   }
   g_doorCache.swap(fresh);
   g_doorCacheValid = true;
-  g_doorCacheMs = millis();
+  g_doorCacheMs = fetchedMs;
+}
+
+bool refreshDoorCache(String &why) {
+  g_doorCacheTried = true;
+  g_doorCacheAttemptMs = millis();
+  std::vector<CachedDoor> fresh;
+  uint32_t noHub = 0;
+  if (!fetchDoorList(fresh, noHub, why)) return false;
+  adoptDoorList(fresh, noHub, millis());
   return true;
+}
+
+// GET /doors takes 2-6 s, so the periodic refresh runs on its own task rather
+// than stalling the loop, where it would delay a press by that long. The loop
+// task adopts the result (adoptBackgroundDoorList) between transitions.
+struct BackgroundDoorFetch {
+  std::atomic<bool> running{false};
+  std::atomic<bool> finished{false};
+  bool ok = false;
+  std::vector<CachedDoor> doors;
+  uint32_t noHub = 0;
+  uint32_t fetchedMs = 0;
+  String why;
+};
+BackgroundDoorFetch g_bgFetch;
+
+void backgroundDoorFetchTask(void *) {
+  g_bgFetch.ok = fetchDoorList(g_bgFetch.doors, g_bgFetch.noHub, g_bgFetch.why);
+  g_bgFetch.fetchedMs = millis();
+  g_bgFetch.finished = true;
+  vTaskDelete(nullptr);
+}
+
+void startBackgroundDoorFetch() {
+  if (g_bgFetch.running) return;
+  g_doorCacheTried = true;
+  g_doorCacheAttemptMs = millis();
+  g_bgFetch.finished = false;
+  g_bgFetch.why = "";
+  g_bgFetch.running = true;
+  if (xTaskCreate(backgroundDoorFetchTask, "doorlist", UNIFI_DOOR_WORKER_STACK, nullptr, 1,
+                  nullptr) != pdPASS) {
+    g_bgFetch.running = false;
+    LOGW(kTag, "could not start the door list refresh task");
+  }
+}
+
+void adoptBackgroundDoorList() {
+  if (!g_bgFetch.running || !g_bgFetch.finished) return;
+  if (g_bgFetch.ok) {
+    adoptDoorList(g_bgFetch.doors, g_bgFetch.noHub, g_bgFetch.fetchedMs);
+  } else {
+    LOGW(kTag, "%s", g_bgFetch.why.c_str());
+  }
+  g_bgFetch.doors.clear();
+  g_bgFetch.running = false;
+}
+
+// The cached relay state is trusted for skipping a per-door relay read only
+// while it is this fresh.
+bool doorCacheFresh() {
+  return g_doorCacheValid && millis() - g_doorCacheMs <= DOOR_RELAY_TRUST_MS;
 }
 
 String doorName(const String &id) {
@@ -253,10 +317,11 @@ struct DoorPool {
   DoorJobFn fn = nullptr;
   void *ctx = nullptr;
   SemaphoreHandle_t done = nullptr;
+  std::atomic<bool> stop{false};  // no new jobs start once set
 };
 
 void drainPool(DoorPool &pool) {
-  for (;;) {
+  while (!pool.stop) {
     size_t i = pool.next.fetch_add(1);
     if (i >= pool.count) return;
     pool.fn(i, pool.ctx);
@@ -271,12 +336,16 @@ void poolWorker(void *arg) {
 }
 
 // Runs fn(0) .. fn(count - 1) on up to UNIFI_DOOR_WORKERS tasks and returns
-// once all of them have finished. Lock-rule calls spend 6-7 s waiting on the
+// once all of them have finished. Lock-rule calls spend 1-7 s waiting on the
 // controller, so overlapping them is what brings a lockdown down from minutes.
 // Each worker holds one TLS session, so the pool is sized down to free heap;
 // if no task can be started the jobs run here instead.
-void runDoorJobs(size_t count, DoorJobFn fn, void *ctx) {
-  if (count == 0) return;
+//
+// With `keepGoing`, the calling (loop) task polls it while it waits, and once
+// it returns false no further job starts; the calls already in flight finish.
+// Returns false if jobs were skipped that way.
+bool runDoorJobs(size_t count, DoorJobFn fn, void *ctx, bool (*keepGoing)() = nullptr) {
+  if (count == 0) return true;
   size_t freeHeap = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
   size_t byHeap = std::max<size_t>(1, freeHeap / UNIFI_TLS_HEAP_BYTES);
   size_t workers = std::min<size_t>(count, std::min<size_t>(UNIFI_DOOR_WORKERS, byHeap));
@@ -303,8 +372,47 @@ void runDoorJobs(size_t count, DoorJobFn fn, void *ctx) {
          static_cast<unsigned>(UNIFI_DOOR_WORKERS), freeHeap);
   }
   if (started == 0) drainPool(pool);
-  for (size_t w = 0; w < started; w++) xSemaphoreTake(pool.done, portMAX_DELAY);
+  for (size_t w = 0; w < started;) {
+    if (!keepGoing) {
+      xSemaphoreTake(pool.done, portMAX_DELAY);
+      w++;
+    } else if (xSemaphoreTake(pool.done, pdMS_TO_TICKS(20)) == pdTRUE) {
+      w++;
+    } else if (!pool.stop && !keepGoing()) {
+      pool.stop = true;
+    }
+  }
   if (pool.done) vSemaphoreDelete(pool.done);
+  return pool.next.load() >= count;
+}
+
+// Door and policy jobs sharing one pool, so a transition takes as long as the
+// slower of the two rather than both. Door jobs [0, doorsFirst) start first,
+// then the policy jobs, then the remaining door jobs.
+struct MixedJobs {
+  size_t doorCount = 0;
+  size_t doorsFirst = 0;
+  size_t policyCount = 0;
+  DoorJobFn doorFn = nullptr;
+  void *doorCtx = nullptr;
+  DoorJobFn policyFn = nullptr;
+  void *policyCtx = nullptr;
+};
+
+void mixedJob(size_t index, void *arg) {
+  MixedJobs &m = *static_cast<MixedJobs *>(arg);
+  if (index < m.doorsFirst) {
+    m.doorFn(index, m.doorCtx);
+  } else if (index < m.doorsFirst + m.policyCount) {
+    m.policyFn(index - m.doorsFirst, m.policyCtx);
+  } else {
+    m.doorFn(index - m.policyCount, m.doorCtx);
+  }
+}
+
+void runMixedJobs(MixedJobs &m) {
+  m.doorsFirst = std::min(m.doorsFirst, m.doorCount);
+  runDoorJobs(m.doorCount + m.policyCount, mixedJob, &m);
 }
 
 // --- locking ---
@@ -355,6 +463,10 @@ bool lockDoor(const CachedDoor &door, String &why) {
 struct DoorPass {
   const std::vector<CachedDoor> *doors = nullptr;
   bool initial = false;  // rules seen now are the pre-lockdown state
+  // The door list is fresh enough that a door it shows unlocked needs no
+  // relay read of its own (see doorCacheFresh).
+  bool trustCachedRelay = false;
+  uint32_t startedMs = 0;
   std::atomic<uint32_t> locked{0};
   std::atomic<uint32_t> failed{0};
   String firstError;  // guarded by DoorLock
@@ -378,10 +490,11 @@ void secureDoorJob(size_t index, void *arg) {
   // Stairs: rule "schedule", relay locked). Only a door whose relay is
   // actually released counts as open, so the lift never unlocks a door the
   // schedule was still holding shut. If the relay cannot be read the door is
-  // locked anyway, with nothing recorded to reopen.
+  // locked anyway, with nothing recorded to reopen. On the press itself a
+  // fresh door list showing the relay released saves that read.
   bool relayKnown = true;
   bool relayUnlocked = true;
-  if (got.ok && rule.type == "schedule") {
+  if (got.ok && rule.type == "schedule" && !(pass.trustCachedRelay && door.unlocked)) {
     relayKnown = unifiGetDoorRelayUnlocked(door.id.c_str(), relayUnlocked).ok;
   }
   bool heldShut = rule.type == "schedule" && relayKnown && !relayUnlocked;
@@ -468,10 +581,10 @@ void secureDoorJob(size_t index, void *arg) {
        got.ok ? rule.type.c_str() : "unreadable");
 }
 
-// Reads every hub-bound door's rule and locks the open ones, doors that were
-// unlocked when the list was fetched first. True when no door was left open
-// and every door could be read.
-bool runDoorPass(bool initial, String &errors) {
+// Sets up a pass over every hub-bound door, doors that were unlocked when the
+// list was fetched first; `openFirst` is how many those are.
+bool prepareDoorPass(DoorPass &pass, std::vector<CachedDoor> &order, size_t &openFirst,
+                     bool initial, String &errors) {
   if (!g_doorCacheValid) {
     String why;
     if (!refreshDoorCache(why)) {
@@ -479,17 +592,20 @@ bool runDoorPass(bool initial, String &errors) {
       return false;
     }
   }
-  std::vector<CachedDoor> order(g_doorCache);
-  std::stable_partition(order.begin(), order.end(),
-                        [](const CachedDoor &d) { return d.unlocked; });
-
-  DoorPass pass;
+  order = g_doorCache;
+  auto split = std::stable_partition(order.begin(), order.end(),
+                                     [](const CachedDoor &d) { return d.unlocked; });
+  openFirst = static_cast<size_t>(split - order.begin());
   pass.doors = &order;
   pass.initial = initial;
-  uint32_t startedMs = millis();
-  runDoorJobs(order.size(), secureDoorJob, &pass);
+  pass.trustCachedRelay = initial && doorCacheFresh();
+  pass.startedMs = millis();
+  return true;
+}
 
-  if (initial) {
+// True when no door was left open and every door could be read.
+bool finishDoorPass(DoorPass &pass, String &errors) {
+  if (pass.initial) {
     DoorLock lock;
     g_doorCaptureDone = true;
     persistDoors();
@@ -497,8 +613,8 @@ bool runDoorPass(bool initial, String &errors) {
   if (pass.locked || pass.failed) {
     LOGI(kTag, "door pass: %lu locked, %lu failed, %u checked in %lu ms",
          static_cast<unsigned long>(pass.locked.load()),
-         static_cast<unsigned long>(pass.failed.load()), order.size(),
-         static_cast<unsigned long>(millis() - startedMs));
+         static_cast<unsigned long>(pass.failed.load()), pass.doors->size(),
+         static_cast<unsigned long>(millis() - pass.startedMs));
   }
   if (pass.failed) {
     appendError(errors, String(static_cast<unsigned long>(pass.failed.load())) +
@@ -506,6 +622,23 @@ bool runDoorPass(bool initial, String &errors) {
     return false;
   }
   return true;
+}
+
+// The supervisor's re-check of every door while a lockdown holds. It stops
+// starting door checks as soon as the button is released, so a release never
+// waits for a full pass.
+bool buttonStillEngaged() {
+  buttonTick();
+  return buttonEngaged();
+}
+
+bool superviseDoors(String &errors) {
+  DoorPass pass;
+  std::vector<CachedDoor> order;
+  size_t openFirst = 0;
+  if (!prepareDoorPass(pass, order, openFirst, false, errors)) return false;
+  if (!runDoorJobs(order.size(), secureDoorJob, &pass, buttonStillEngaged)) return true;
+  return finishDoorPass(pass, errors);
 }
 
 // --- restoring ---
@@ -608,8 +741,7 @@ void restoreDoorJob(size_t index, void *arg) {
   markRestored(e.id);
 }
 
-bool restoreDoors(String &errors, uint32_t &reopened) {
-  RestorePass pass;
+void prepareDoorRestore(RestorePass &pass) {
   {
     DoorLock lock;
     for (const DoorEntry &e : g_doors) {
@@ -617,7 +749,9 @@ bool restoreDoors(String &errors, uint32_t &reopened) {
     }
   }
   pass.clockSet = clockIsSet(pass.now);
-  runDoorJobs(pass.entries.size(), restoreDoorJob, &pass);
+}
+
+bool finishDoorRestore(RestorePass &pass, String &errors, uint32_t &reopened) {
   reopened = pass.reopened;
   if (pass.failed) {
     appendError(errors, String(static_cast<unsigned long>(pass.failed.load())) +
@@ -790,10 +924,58 @@ bool fetchCheckedPolicies(JsonDocument &fetched, String &errors) {
   return true;
 }
 
-// `prefetched` is a policy list that already passed fetchCheckedPolicies.
-bool clearPolicies(String &errors, uint32_t &cleared, uint32_t &skipped,
-                   JsonDocument *prefetched) {
-  String exemptIds = configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
+// Policy writes as pool jobs. `todo` points into `snapshot`, which the workers
+// only read.
+struct PolicyPass {
+  bool restoring = false;  // false: clear the resources; true: write back the snapshot's
+  JsonDocument snapshot;
+  String exemptIds;
+  std::vector<JsonObjectConst> todo;
+  uint32_t skipped = 0;
+  std::atomic<uint32_t> done{0};
+  std::atomic<uint32_t> failed{0};
+  String firstError;  // guarded by DoorLock
+};
+
+void policyJob(size_t index, void *arg) {
+  PolicyPass &pass = *static_cast<PolicyPass *>(arg);
+  JsonObjectConst policy = pass.todo[index];
+  UnifiCallResult r;
+  if (pass.restoring) {
+    r = unifiPutPolicyResources(policy, policy["resources"].as<JsonArrayConst>());
+  } else {
+    JsonDocument empty;
+    empty.to<JsonArray>();
+    r = unifiPutPolicyResources(policy, empty.as<JsonArrayConst>());
+  }
+  if (r.ok) {
+    pass.done++;
+    return;
+  }
+  pass.failed++;
+  LOGE(kTag, "could not %s policy %s: %s", pass.restoring ? "restore" : "clear",
+       policy["name"] | (policy["id"] | "?"), r.message.c_str());
+  DoorLock lock;
+  if (!pass.firstError.length()) pass.firstError = String(policy["id"] | "?") + ": " + r.message;
+}
+
+// Fills pass.todo with every non-exempt policy in the snapshot.
+void listPolicyJobs(PolicyPass &pass) {
+  for (JsonObjectConst policy : pass.snapshot["policies"].as<JsonArrayConst>()) {
+    if (idInList(pass.exemptIds, policy["id"] | "")) {
+      pass.skipped++;
+    } else {
+      pass.todo.push_back(policy);
+    }
+  }
+}
+
+// Writes the snapshot (unless one is left from an engage that did not finish)
+// and lists the policies to clear. Nothing is cleared without a snapshot on
+// flash. `prefetched` is a policy list that already passed
+// fetchCheckedPolicies.
+bool prepareClearPolicies(PolicyPass &pass, String &errors, JsonDocument *prefetched) {
+  pass.exemptIds = configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
 
   if (!policySnapshotExists()) {
     JsonDocument own;
@@ -805,8 +987,7 @@ bool clearPolicies(String &errors, uint32_t &cleared, uint32_t &skipped,
       }
       fetchedPtr = &own;
     }
-    JsonDocument &fetched = *fetchedPtr;
-    if (!writeSnapshot(fetched)) {
+    if (!writeSnapshot(*fetchedPtr)) {
       appendError(errors, "could not persist the policy snapshot; refusing to clear any policy");
       return false;
     }
@@ -814,39 +995,34 @@ bool clearPolicies(String &errors, uint32_t &cleared, uint32_t &skipped,
     LOGW(kTag, "reusing the existing policy snapshot; a previous engage did not finish");
   }
 
-  JsonDocument snapshot;
-  if (!readSnapshot(snapshot)) {
+  if (!readSnapshot(pass.snapshot)) {
     appendError(errors, "policy snapshot could not be read back");
     return false;
   }
+  listPolicyJobs(pass);
+  return true;
+}
 
-  for (JsonObjectConst policy : snapshot["policies"].as<JsonArrayConst>()) {
-    const char *id = policy["id"] | "";
-    if (idInList(exemptIds, id)) {
-      skipped++;
-      continue;
-    }
-    JsonDocument empty;
-    empty.to<JsonArray>();
-    UnifiCallResult putResult = unifiPutPolicyResources(policy, empty.as<JsonArrayConst>());
-    if (!putResult.ok) {
-      appendError(errors, String("could not clear policy ") + id + ": " + putResult.message);
-      return false;
-    }
-    cleared++;
+bool finishClearPolicies(PolicyPass &pass, String &errors) {
+  if (pass.failed) {
+    appendError(errors, String(static_cast<unsigned long>(pass.failed.load())) +
+                            " policies not cleared, first: " + pass.firstError);
+    return false;
   }
   setPoliciesCleared(true);
   return true;
 }
 
-bool restorePolicies(String &errors, uint32_t &restored) {
-  if (!policySnapshotExists()) {
+// Reads the snapshot and lists the policies to write back. Sets `nothingToDo`
+// when there is no snapshot.
+bool prepareRestorePolicies(PolicyPass &pass, String &errors, bool &nothingToDo) {
+  pass.restoring = true;
+  nothingToDo = !policySnapshotExists();
+  if (nothingToDo) {
     setPoliciesCleared(false);
     return true;
   }
-
-  JsonDocument snapshot;
-  if (!readSnapshot(snapshot)) {
+  if (!readSnapshot(pass.snapshot)) {
     appendError(errors, "policy snapshot could not be read; NOT deleting it, policies must be "
                         "restored by hand");
     return false;
@@ -854,26 +1030,24 @@ bool restorePolicies(String &errors, uint32_t &restored) {
 
   // Prefer the list recorded when the snapshot was taken; if the config was
   // changed since, the policies skipped then are still the ones to skip now.
-  const char *snapExempt = snapshot["exempt_policy_ids"] | "";
+  const char *snapExempt = pass.snapshot["exempt_policy_ids"] | "";
   // A snapshot left on flash by pre-exempt-list firmware names one policy.
-  if (!*snapExempt) snapExempt = snapshot["lockdown_policy_id"] | "";
-  String exemptIds = strlen(snapExempt) ? String(snapExempt)
-                                        : configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
-  for (JsonObjectConst policy : snapshot["policies"].as<JsonArrayConst>()) {
-    const char *id = policy["id"] | "";
-    if (idInList(exemptIds, id)) continue;
-    JsonArrayConst resources = policy["resources"].as<JsonArrayConst>();
-    UnifiCallResult putResult = unifiPutPolicyResources(policy, resources);
-    if (!putResult.ok) {
-      appendError(errors, String("could not restore policy ") + id + ": " + putResult.message);
-      return false;
-    }
-    restored++;
-  }
+  if (!*snapExempt) snapExempt = pass.snapshot["lockdown_policy_id"] | "";
+  pass.exemptIds = strlen(snapExempt) ? String(snapExempt)
+                                      : configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
+  listPolicyJobs(pass);
+  return true;
+}
 
-  // Read back before the snapshot goes: the controller has acknowledged a
-  // policy write with SUCCESS while storing no doors at all (2026-09). Kept
-  // snapshot = the restore is retried with backoff.
+// Reads back before the snapshot goes: the controller has acknowledged a
+// policy write with SUCCESS while storing no doors at all (2026-09). Kept
+// snapshot = the restore is retried with backoff.
+bool finishRestorePolicies(PolicyPass &pass, String &errors) {
+  if (pass.failed) {
+    appendError(errors, String(static_cast<unsigned long>(pass.failed.load())) +
+                            " policies not restored, first: " + pass.firstError);
+    return false;
+  }
   JsonDocument live;
   UnifiCallResult readBack = unifiFetchPolicies(live);
   if (!readBack.ok) {
@@ -883,9 +1057,8 @@ bool restorePolicies(String &errors, uint32_t &restored) {
   }
   uint32_t mismatched = 0;
   String firstMismatch;
-  for (JsonObjectConst policy : snapshot["policies"].as<JsonArrayConst>()) {
+  for (JsonObjectConst policy : pass.todo) {
     const char *id = policy["id"] | "";
-    if (idInList(exemptIds, id)) continue;
     JsonArrayConst now;
     bool found = false;
     for (JsonObjectConst candidate : live["data"].as<JsonArrayConst>()) {
@@ -916,12 +1089,14 @@ bool restorePolicies(String &errors, uint32_t &restored) {
 // ---------------------------------------------------------- transitions ----
 
 // The exempt-list safety check gates everything: if a configured exempt
-// policy is missing from the controller, nothing is changed at all. Then doors,
-// since a door on an unlock schedule ignores badge policies and until it is
-// locked the lockdown does nothing there. Then policies, so only the exempt
-// ones open the now-locked doors. Past the check, a failure on either side
-// does not stop the other; the whole thing is retried with backoff.
+// policy is missing from the controller, nothing is changed at all. Then the
+// doors and the policies at once, on one pool: a door on an unlock schedule
+// ignores badge policies, so its lock call goes first, and the policy clears
+// run alongside the remaining door checks. Both only take access away, so
+// their order does not matter for safety. Past the check, a failure on either
+// side does not stop the other; the whole thing is retried with backoff.
 bool engage() {
+  uint32_t startedMs = millis();
   String errors;
   JsonDocument checked;
   bool haveChecked = false;
@@ -942,14 +1117,36 @@ bool engage() {
     g_respected.clear();
     persistDoors();
   }
-  g_doorsSecured = runDoorPass(initial, errors);
-  g_lastSuperviseMs = millis();
 
-  uint32_t cleared = 0;
-  uint32_t skipped = 0;
+  DoorPass doors;
+  std::vector<CachedDoor> order;
+  size_t openFirst = 0;
+  bool doorsReady = prepareDoorPass(doors, order, openFirst, initial, errors);
+
+  PolicyPass policies;
   bool alreadyCleared = g_policiesCleared;
-  bool policiesOk =
-      alreadyCleared || clearPolicies(errors, cleared, skipped, haveChecked ? &checked : nullptr);
+  bool policiesReady = !alreadyCleared &&
+                       prepareClearPolicies(policies, errors, haveChecked ? &checked : nullptr);
+
+  MixedJobs jobs;
+  if (doorsReady) {
+    jobs.doorCount = order.size();
+    jobs.doorsFirst = openFirst;
+    jobs.doorFn = secureDoorJob;
+    jobs.doorCtx = &doors;
+  }
+  if (policiesReady) {
+    jobs.policyCount = policies.todo.size();
+    jobs.policyFn = policyJob;
+    jobs.policyCtx = &policies;
+  }
+  runMixedJobs(jobs);
+
+  g_doorsSecured = doorsReady && finishDoorPass(doors, errors);
+  g_lastSuperviseMs = millis();
+  bool policiesOk = alreadyCleared || (policiesReady && finishClearPolicies(policies, errors));
+  uint32_t cleared = policies.done;
+  uint32_t skipped = policies.skipped;
 
   if (!g_doorsSecured || !policiesOk) {
     fail(errors);
@@ -960,18 +1157,24 @@ bool engage() {
     DoorLock lock;
     held = g_doors.size();
   }
+  unsigned long tookMs = millis() - startedMs;
   if (alreadyCleared) {
-    LOGI(kTag, "LOCKDOWN ENGAGED - every door now locked (%u held by the lockdown)", held);
+    LOGI(kTag, "LOCKDOWN ENGAGED in %lu ms - every door now locked (%u held by the lockdown)",
+         tookMs, held);
   } else {
-    LOGI(kTag, "LOCKDOWN ENGAGED - %u open doors locked (badges still governed by policy), "
-               "cleared door/door-group resources on %lu policies, left %lu exempt policies "
-               "untouched",
-         held, static_cast<unsigned long>(cleared), static_cast<unsigned long>(skipped));
+    LOGI(kTag, "LOCKDOWN ENGAGED in %lu ms - %u open doors locked (badges still governed by "
+               "policy), cleared door/door-group resources on %lu policies, left %lu exempt "
+               "policies untouched",
+         tookMs, held, static_cast<unsigned long>(cleared), static_cast<unsigned long>(skipped));
   }
   return true;
 }
 
+// Doors and policies at once, as in engage(); the slower door calls start
+// first. The policy snapshot is deleted only once the policies read back
+// identical to it.
 bool restore() {
+  uint32_t startedMs = millis();
   String errors;
   if (!g_doorCacheValid) {
     String why;
@@ -989,17 +1192,41 @@ bool restore() {
     }
   }
 
-  uint32_t restoredPolicies = 0;
+  PolicyPass policies;
+  bool noPolicySnapshot = false;
+  bool policiesReady = prepareRestorePolicies(policies, errors, noPolicySnapshot);
+  bool havePolicies = policiesReady && !noPolicySnapshot;
+
+  RestorePass doors;
+  bool haveDoors = g_doorSnapExists;
+  if (haveDoors) prepareDoorRestore(doors);
+
+  MixedJobs jobs;
+  if (haveDoors) {
+    jobs.doorCount = doors.entries.size();
+    jobs.doorsFirst = jobs.doorCount;
+    jobs.doorFn = restoreDoorJob;
+    jobs.doorCtx = &doors;
+  }
+  if (havePolicies) {
+    jobs.policyCount = policies.todo.size();
+    jobs.policyFn = policyJob;
+    jobs.policyCtx = &policies;
+  }
+  runMixedJobs(jobs);
+
+  bool ok = policiesReady;
+  if (havePolicies && !finishRestorePolicies(policies, errors)) ok = false;
   uint32_t reopened = 0;
-  bool ok = restorePolicies(errors, restoredPolicies);
-  if (g_doorSnapExists && !restoreDoors(errors, reopened)) ok = false;
+  if (haveDoors && !finishDoorRestore(doors, errors, reopened)) ok = false;
   if (!ok) {
     fail(errors);
     return false;
   }
-  LOGI(kTag, "LOCKDOWN LIFTED - restored resources on %lu policies, reopened %lu doors whose "
-             "windows were still running, snapshots removed",
-       static_cast<unsigned long>(restoredPolicies), static_cast<unsigned long>(reopened));
+  LOGI(kTag, "LOCKDOWN LIFTED in %lu ms - restored resources on %lu policies, reopened %lu "
+             "doors whose windows were still running, snapshots removed",
+       static_cast<unsigned long>(millis() - startedMs),
+       static_cast<unsigned long>(policies.done.load()), static_cast<unsigned long>(reopened));
   return true;
 }
 
@@ -1008,17 +1235,15 @@ bool restore() {
 // ended again.
 void housekeeping(bool engaged) {
   uint32_t now = millis();
-  bool cacheDue = g_doorCacheValid ? now - g_doorCacheMs >= DOOR_CACHE_REFRESH_MS
-                                   : !g_doorCacheTried || now - g_doorCacheAttemptMs >= kDoorCacheRetryMs;
-  if (cacheDue) {
-    String why;
-    if (!refreshDoorCache(why)) LOGW(kTag, "%s", why.c_str());
-  }
+  // A failed fetch is retried after kDoorCacheRetryMs, not on the next tick.
+  bool retryDue = !g_doorCacheTried || now - g_doorCacheAttemptMs >= kDoorCacheRetryMs;
+  bool cacheDue = retryDue && (!g_doorCacheValid || now - g_doorCacheMs >= DOOR_CACHE_REFRESH_MS);
+  if (cacheDue) startBackgroundDoorFetch();
 
   if (engaged && now - g_lastSuperviseMs >= LOCKDOWN_SUPERVISE_MS) {
     g_lastSuperviseMs = now;
     String errors;
-    if (!runDoorPass(false, errors)) {
+    if (!superviseDoors(errors)) {
       // Not settled any more, so the next tick retries the engage with backoff.
       g_doorsSecured = false;
       LOGW(kTag, "lockdown re-check found doors it could not lock: %s", errors.c_str());
@@ -1060,6 +1285,8 @@ void lockdownTick() {
   // unsettled boot reading could engage a phantom lockdown, or, with a snapshot
   // on flash and the button genuinely still held, restore one that should stand.
   if (!buttonStateKnown()) return;
+  // Workers are never running here, so the door list can be swapped.
+  adoptBackgroundDoorList();
   bool desired = buttonEngaged();
   // Lockdown wanted: settled once doors are locked and policies cleared.
   // Normal wanted: settled once no snapshot of either kind remains, so a
