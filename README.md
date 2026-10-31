@@ -356,7 +356,10 @@ only the two you specified wired up.
    - `GET /doors/{id}/lock_rule`.
    - If the door is open (`schedule`, `custom` or `keep_unlock`), the door, that
      rule and when it was due to end go into the door snapshot in NVS
-     **before** the door is touched.
+     **before** the door is touched. A `schedule` door also has its relay read
+     (`GET /doors/{id}`): one still locked inside its window (a "first person
+     in" schedule waiting for its badge) is not open and is left alone, so the
+     lift never unlocks it.
    - `lock_now`, then the rule is read back. A door still open (what `lock_now`
      does to `keep_unlock` is undocumented) is `reset`, which drops its rule,
      and locked again.
@@ -443,6 +446,9 @@ v4.2.16). "Observed" means seen on the live UDM-Pro.
 | `lock_now` ends an active unlock window and any temporary unlock; `lock_early` ends only the window; `reset` ends a temporary unlock and does not apply to `lock_early`; `custom` unlocks for `interval` minutes | §7.10 |
 | `GET /doors/{id}/lock_rule` returns the current rule (`schedule` meaning "in an unlock window now", `keep_lock`, `keep_unlock`, `custom`, `lock_early`) and its `ended_time` | §7.11 |
 | No endpoint reads or writes door unlock schedules; the schedule endpoints are for access-policy schedules | §5.13–5.18 |
+| A door can report `schedule` (in its unlock window) with its relay **locked**: Green Room and Stairs did, apparently "first person in" schedules | Observed 2026-10-31 |
+| A door with no rule and no active window reports an empty `type` | Observed 2026-10-31 |
+| `ended_time` on a `schedule` rule read as plausible window ends (12:15, 23:00, 23:59) | Observed 2026-10-31; to confirm against the configured schedules |
 | No call sets a lock rule on several doors at once | §7.10 |
 | Lock-rule PUTs took 6–7 s each against ~0.3 s for policy PUTs; 21 doors one at a time took 96 s | Observed |
 | A token missing a permission got HTTP 401; the reference documents 403 | Observed |
@@ -469,8 +475,8 @@ on the button:
    resets and retries), but the answer belongs in the table above.
 5. **Parallel lock calls overlap on the controller.** Compare the `door pass:
    ... in N ms` log line with 6–7 s times the number of doors locked.
-6. **What `GET lock_rule` returns for a door with no rule and no window.** The
-   firmware treats anything without a recognised open type as locked.
+6. ~~What `GET lock_rule` returns for a door with no rule and no window.~~
+   An empty `type` (observed 2026-10-31); treated as locked.
 7. **The longest `custom` unlock the controller accepts.** The firmware asks
    for the whole rest of a window and falls back to 8 hours if refused; try
    `door-rule.sh <door> custom 600` and check the `ended_time` it reports.

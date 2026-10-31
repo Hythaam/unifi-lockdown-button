@@ -373,6 +373,19 @@ void secureDoorJob(size_t index, void *arg) {
   UnifiLockRule rule;
   UnifiCallResult got = unifiGetDoorLockRule(door.id.c_str(), rule);
 
+  // A door can be inside its unlock window and still locked: a "first person
+  // in" schedule waits for a designated badge (seen live on Green Room and
+  // Stairs: rule "schedule", relay locked). Only a door whose relay is
+  // actually released counts as open, so the lift never unlocks a door the
+  // schedule was still holding shut. If the relay cannot be read the door is
+  // locked anyway, with nothing recorded to reopen.
+  bool relayKnown = true;
+  bool relayUnlocked = true;
+  if (got.ok && rule.type == "schedule") {
+    relayKnown = unifiGetDoorRelayUnlocked(door.id.c_str(), relayUnlocked).ok;
+  }
+  bool heldShut = rule.type == "schedule" && relayKnown && !relayUnlocked;
+
   bool act = false;
   {
     DoorLock lock;
@@ -393,23 +406,27 @@ void secureDoorJob(size_t index, void *arg) {
     } else if (at >= 0 && !g_doors[at].secured) {
       // Owed from an earlier pass; done once it is no longer open.
       DoorEntry &e = g_doors[at];
-      act = isOpenRule(rule.type);
+      act = isOpenRule(rule.type) && !heldShut;
       if (!act) {
         e.secured = changed = true;
-      } else if (rule.type == "schedule" && e.type != "keep_unlock") {
+      } else if (rule.type == "schedule" && e.type != "keep_unlock" && relayKnown) {
         e.ended = std::max(e.ended, rule.endedTime);
         changed = true;
       }
+    } else if (heldShut) {
+      // In its window but still locked: nothing to end, nothing to reopen.
     } else if (rule.type == "schedule") {
       // In an unlock window: open at the press, or a window that opened since.
       // The latest window end is what the lift reopens the door until.
       // ASSUMES ended_time on a "schedule" rule is the end of that window.
+      // An unreadable relay records no end time, so the door is not reopened.
+      uint32_t ended = relayKnown ? rule.endedTime : 0;
       if (at < 0) {
-        g_doors.push_back(DoorEntry{door.id, "schedule", rule.endedTime});
+        g_doors.push_back(DoorEntry{door.id, relayKnown ? "schedule" : "unknown", ended});
       } else {
         DoorEntry &e = g_doors[at];
-        if (e.type == "unknown") e.type = "schedule";
-        if (e.type != "keep_unlock") e.ended = std::max(e.ended, rule.endedTime);
+        if (e.type == "unknown" && relayKnown) e.type = "schedule";
+        if (e.type != "keep_unlock") e.ended = std::max(e.ended, ended);
         e.secured = false;
       }
       act = changed = true;

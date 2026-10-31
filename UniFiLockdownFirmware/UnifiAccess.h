@@ -68,6 +68,11 @@ UnifiCallResult unifiFetchDoors(JsonDocument &doc);
 
 UnifiCallResult unifiGetDoorLockRule(const char *doorId, UnifiLockRule &out);
 
+// Whether the door's lock relay is released right now (GET /doors/{id},
+// door_lock_relay_status). A door can be in an unlock window and still
+// locked - a "first person in" schedule waits for a designated badge.
+UnifiCallResult unifiGetDoorRelayUnlocked(const char *doorId, bool &unlocked);
+
 // Sets a door's lock rule (see the table above). `intervalMinutes` is sent
 // only with "custom".
 UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType,

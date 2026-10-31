@@ -233,6 +233,67 @@ UnifiCallResult unifiGetDoorLockRule(const char *doorId, UnifiLockRule &out) {
   return result;
 }
 
+UnifiCallResult unifiGetDoorRelayUnlocked(const char *doorId, bool &unlocked) {
+  UnifiCallResult result;
+  unlocked = false;
+  if (!doorId || !*doorId) {
+    result.message = "door has no id";
+    return result;
+  }
+
+  String base = unifiBaseUrl();
+  if (base.length() == 0) {
+    result.message = "controller host not configured";
+    return result;
+  }
+
+  String url = base + "/doors/" + doorId;
+  NetworkClientSecure client;
+  configureTls(client);
+
+  HTTPClient http;
+  http.setTimeout(UNIFI_HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(UNIFI_HTTP_TIMEOUT_MS);
+  if (!http.begin(client, url)) {
+    result.message = "could not open connection to " + url;
+    return result;
+  }
+  http.addHeader("Authorization", String("Bearer ") + configGet(PARAM_UNIFI_API_KEY));
+  http.addHeader("Accept", "application/json");
+
+  // Not logged on success, for the same reason as unifiGetDoorLockRule.
+  result.httpCode = http.GET();
+  String response = http.getString();
+  http.end();
+
+  if (result.httpCode != 200) {
+    result.message = String("GET /doors/") + doorId + " returned HTTP " + result.httpCode +
+                     httpHint(result.httpCode);
+    return result;
+  }
+
+  JsonDocument filter;
+  filter["code"] = true;
+  filter["msg"] = true;
+  filter["data"]["door_lock_relay_status"] = true;
+  JsonDocument doc;
+  DeserializationError err =
+      deserializeJson(doc, response, DeserializationOption::Filter(filter));
+  if (err) {
+    result.message = String("could not parse door: ") + err.c_str();
+    return result;
+  }
+  if (!payloadSucceeded(doc, result.message)) return result;
+  const char *relay = doc["data"]["door_lock_relay_status"] | "";
+  if (strcmp(relay, "lock") != 0 && strcmp(relay, "unlock") != 0) {
+    result.message = String("door reported relay status '") + relay + "'";
+    return result;
+  }
+  unlocked = strcmp(relay, "unlock") == 0;
+  result.ok = true;
+  return result;
+}
+
 UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType,
                                      uint32_t intervalMinutes) {
   UnifiCallResult result;
