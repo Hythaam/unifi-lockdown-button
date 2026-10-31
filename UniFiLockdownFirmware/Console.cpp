@@ -1,5 +1,7 @@
 #include "Console.h"
 
+#include <esp_heap_caps.h>
+
 #include "ButtonInput.h"
 #include "Config.h"
 #include "Lockdown.h"
@@ -239,6 +241,10 @@ void consolePrintStatus(Print &out) {
                                       : "unconfigured pattern (0.25/0.25/0.25/1.0)");
   out.printf("log      : %u of %lu bytes used\r\n", logUsedBytes(),
              static_cast<unsigned long>(LOG_CAPACITY_BYTES));
+  out.printf("memory   : %u bytes free, largest block %u, lowest since boot %u\r\n",
+             heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+             heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT));
 }
 
 void consolePrintHelp(Print &out) {

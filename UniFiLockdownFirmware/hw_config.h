@@ -11,7 +11,7 @@
 #include <Arduino.h>
 
 #define FW_NAME "UniFi Access Lockdown Controller"
-#define FW_VERSION "1.3.0"
+#define FW_VERSION "1.3.1"
 
 // ---------------------------------------------------------------- VERIFY ----
 
@@ -78,7 +78,10 @@
 // HTTPClient.
 #define UNIFI_DOOR_WORKERS 8
 #define UNIFI_DOOR_WORKER_STACK 12288
-#define UNIFI_TLS_HEAP_BYTES (56UL * 1024UL)
+// Measured 2026-10-31 without PSRAM: six sessions at once took free heap from
+// 365 KB to 11 KB and some handshakes failed; five held. 80 KB per session
+// gives four workers on that heap.
+#define UNIFI_TLS_HEAP_BYTES (80UL * 1024UL)
 
 // While a lockdown holds, every door is re-checked this often so an unlock
 // schedule window that opens mid-lockdown is ended again.

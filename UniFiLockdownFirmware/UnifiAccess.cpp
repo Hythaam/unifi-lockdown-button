@@ -2,6 +2,7 @@
 
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
+#include <esp_random.h>
 
 #include "Config.h"
 #include "Logger.h"
@@ -58,7 +59,7 @@ String unifiBaseUrl() {
   return String("https://") + host + ":" + UNIFI_API_PORT + UNIFI_API_BASE_PATH;
 }
 
-UnifiCallResult unifiFetchPolicies(JsonDocument &doc) {
+static UnifiCallResult unifiFetchPoliciesOnce(JsonDocument &doc) {
   UnifiCallResult result;
   String base = unifiBaseUrl();
   if (base.length() == 0) {
@@ -117,7 +118,7 @@ UnifiCallResult unifiFetchPolicies(JsonDocument &doc) {
   return result;
 }
 
-UnifiCallResult unifiFetchDoors(JsonDocument &doc) {
+static UnifiCallResult unifiFetchDoorsOnce(JsonDocument &doc) {
   UnifiCallResult result;
   String base = unifiBaseUrl();
   if (base.length() == 0) {
@@ -177,7 +178,7 @@ UnifiCallResult unifiFetchDoors(JsonDocument &doc) {
   return result;
 }
 
-UnifiCallResult unifiGetDoorLockRule(const char *doorId, UnifiLockRule &out) {
+static UnifiCallResult unifiGetDoorLockRuleOnce(const char *doorId, UnifiLockRule &out) {
   UnifiCallResult result;
   out = UnifiLockRule();
   if (!doorId || !*doorId) {
@@ -234,7 +235,7 @@ UnifiCallResult unifiGetDoorLockRule(const char *doorId, UnifiLockRule &out) {
   return result;
 }
 
-UnifiCallResult unifiGetDoorRelayUnlocked(const char *doorId, bool &unlocked) {
+static UnifiCallResult unifiGetDoorRelayUnlockedOnce(const char *doorId, bool &unlocked) {
   UnifiCallResult result;
   unlocked = false;
   if (!doorId || !*doorId) {
@@ -295,8 +296,8 @@ UnifiCallResult unifiGetDoorRelayUnlocked(const char *doorId, bool &unlocked) {
   return result;
 }
 
-UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType,
-                                     uint32_t intervalMinutes) {
+static UnifiCallResult unifiSetDoorLockRuleOnce(const char *doorId, const char *ruleType,
+                                                uint32_t intervalMinutes) {
   UnifiCallResult result;
   if (!doorId || !*doorId) {
     result.message = "door has no id";
@@ -356,7 +357,7 @@ UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType,
   return result;
 }
 
-UnifiCallResult unifiPutPolicyResources(JsonObjectConst policy, JsonArrayConst resources) {
+static UnifiCallResult unifiPutPolicyResourcesOnce(JsonObjectConst policy, JsonArrayConst resources) {
   UnifiCallResult result;
   const char *id = policy["id"] | "";
   if (strlen(id) == 0) {
@@ -421,4 +422,45 @@ UnifiCallResult unifiPutPolicyResources(JsonObjectConst policy, JsonArrayConst r
 
   result.ok = true;
   return result;
+}
+
+// A call that never connected (HTTP -1: no socket, refused, or a TLS handshake
+// that could not get memory) is retried twice after a short random pause.
+// Nothing reached the controller, so a retried PUT is never applied twice.
+// Door workers starting together had every handshake fail at once on the live
+// device (2026-10-31); the random pause spreads them out.
+template <typename Call>
+UnifiCallResult withConnectRetry(Call call) {
+  UnifiCallResult r = call();
+  for (int i = 0; i < 2 && !r.ok && r.httpCode == HTTPC_ERROR_CONNECTION_REFUSED; i++) {
+    vTaskDelay(pdMS_TO_TICKS(150 + esp_random() % 350));
+    r = call();
+  }
+  return r;
+}
+
+UnifiCallResult unifiFetchPolicies(JsonDocument &doc) {
+  return withConnectRetry([&] { return unifiFetchPoliciesOnce(doc); });
+}
+
+UnifiCallResult unifiFetchDoors(JsonDocument &doc) {
+  return withConnectRetry([&] { return unifiFetchDoorsOnce(doc); });
+}
+
+UnifiCallResult unifiGetDoorLockRule(const char *doorId, UnifiLockRule &out) {
+  return withConnectRetry([&] { return unifiGetDoorLockRuleOnce(doorId, out); });
+}
+
+UnifiCallResult unifiGetDoorRelayUnlocked(const char *doorId, bool &unlocked) {
+  return withConnectRetry([&] { return unifiGetDoorRelayUnlockedOnce(doorId, unlocked); });
+}
+
+UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType,
+                                     uint32_t intervalMinutes) {
+  return withConnectRetry(
+      [&] { return unifiSetDoorLockRuleOnce(doorId, ruleType, intervalMinutes); });
+}
+
+UnifiCallResult unifiPutPolicyResources(JsonObjectConst policy, JsonArrayConst resources) {
+  return withConnectRetry([&] { return unifiPutPolicyResourcesOnce(policy, resources); });
 }

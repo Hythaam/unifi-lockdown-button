@@ -348,7 +348,11 @@ bool runDoorJobs(size_t count, DoorJobFn fn, void *ctx, bool (*keepGoing)() = nu
   if (count == 0) return true;
   size_t freeHeap = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
   size_t byHeap = std::max<size_t>(1, freeHeap / UNIFI_TLS_HEAP_BYTES);
-  size_t workers = std::min<size_t>(count, std::min<size_t>(UNIFI_DOOR_WORKERS, byHeap));
+  // Each failed attempt of a transition halves the pool, so a retry still gets
+  // through if parallel connections are what failed (2026-10-31: every
+  // parallel call failed with HTTP -1 while single calls worked).
+  size_t byAttempts = std::max<size_t>(1, UNIFI_DOOR_WORKERS >> std::min<uint32_t>(g_attempts, 3));
+  size_t workers = std::min<size_t>(count, std::min<size_t>(byAttempts, byHeap));
 
   DoorPool pool;
   pool.count = count;
@@ -368,8 +372,9 @@ bool runDoorJobs(size_t count, DoorJobFn fn, void *ctx, bool (*keepGoing)() = nu
   static bool reportedHeapLimit = false;
   if (started < workers || (byHeap < UNIFI_DOOR_WORKERS && !reportedHeapLimit)) {
     reportedHeapLimit = reportedHeapLimit || started == workers;
-    LOGW(kTag, "door jobs on %u of %u workers (free heap %u bytes)", started,
-         static_cast<unsigned>(UNIFI_DOOR_WORKERS), freeHeap);
+    LOGW(kTag, "door jobs on %u of %u workers (free heap %u bytes, largest block %u)", started,
+         static_cast<unsigned>(UNIFI_DOOR_WORKERS), freeHeap,
+         heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
   }
   if (started == 0) drainPool(pool);
   for (size_t w = 0; w < started;) {
@@ -758,7 +763,6 @@ bool finishDoorRestore(RestorePass &pass, String &errors, uint32_t &reopened) {
                             " door(s) not restored, first: " + pass.firstError);
     return false;
   }
-  deleteDoorSnapshot();
   return true;
 }
 
@@ -1220,9 +1224,14 @@ bool restore() {
   uint32_t reopened = 0;
   if (haveDoors && !finishDoorRestore(doors, errors, reopened)) ok = false;
   if (!ok) {
+    // The door snapshot stays until the policies are back as well: a policy
+    // snapshot on its own is what a 1.1.x lockdown leaves, and the retry would
+    // take that path (2026-10-31). Doors already put back are marked restored
+    // and skipped.
     fail(errors);
     return false;
   }
+  if (haveDoors) deleteDoorSnapshot();
   LOGI(kTag, "LOCKDOWN LIFTED in %lu ms - restored resources on %lu policies, reopened %lu "
              "doors whose windows were still running, snapshots removed",
        static_cast<unsigned long>(millis() - startedMs),
@@ -1324,7 +1333,10 @@ void lockdownTick() {
 
   if (g_attempts && millis() < g_nextAttemptMs) return;
 
-  LOGI(kTag, "applying %s", desired ? "LOCKDOWN" : "RESTORE");
+  LOGI(kTag, "applying %s (free heap %u bytes, largest block %u, lowest since boot %u)",
+       desired ? "LOCKDOWN" : "RESTORE", heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+       heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT),
+       heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT));
   bool ok = desired ? engage() : restore();
   if (ok) {
     g_attempts = 0;

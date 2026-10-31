@@ -351,7 +351,10 @@ only the two you specified wired up.
 2. **Doors and policies, at the same time.** The policy list fetched for the
    safety check is written to `/policies.json` (temp file and rename), then
    every door and every non-exempt policy is handled on one pool of up to 8
-   worker tasks (`UNIFI_DOOR_WORKERS`, fewer if free heap is short). Doors
+   worker tasks (`UNIFI_DOOR_WORKERS`). Each in-flight call holds a TLS
+   session of ~60 KB, so without PSRAM free heap allows four
+   (`UNIFI_TLS_HEAP_BYTES`); each failed attempt of a transition halves the
+   pool again, and a call that could not connect is retried twice. Doors
    that were unlocked when the door list was last fetched go first, then the
    policies, then the remaining doors. Both sides only take access away, so
    running them together is safe and the press takes as long as the slower
