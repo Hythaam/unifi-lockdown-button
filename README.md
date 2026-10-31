@@ -100,7 +100,9 @@ the permission each needs according to the UniFi Access API reference:
 
 In the UniFi Access token dialog that is **Access Policy (edit)** and
 **Locations (edit)**: "space" in the reference is "Locations" in the UI.
-Nothing else is needed. A token's permissions cannot be changed after it is
+Nothing else is needed; in particular Locations (view) is **not** enough, since
+every lock-rule change is then refused (HTTP 401) and scheduled-open doors stay
+open through a lockdown. A token's permissions cannot be changed after it is
 created, so a token missing one has to be replaced. Lock-rule calls need UniFi
 Access 1.24.6 or newer. Before trusting the device with live doors, work through
 [Validating on the live controller](#validating-on-the-live-controller).
@@ -178,12 +180,18 @@ the correct target.
    `HTTPClient` and `NetworkClientSecure` all ship with the core.
 4. **Partition scheme** — the retained log measures ~1.22 MB on flash for
    1 MiB of log text (LittleFS overhead is ~17%), so the filesystem partition
-   needs to be comfortably above that. "No OTA (1MB APP/3MB SPIFFS)" is what
-   `scripts/build.sh` uses; the board's own default only gives ~1.5 MB.
+   needs to be comfortably above that. "No OTA (2MB APP/2MB SPIFFS)"
+   (`no_ota`) is what `scripts/build.sh` uses: the app no longer fits the 1 MB
+   slot of "No OTA (1MB APP/3MB SPIFFS)", and the board's own default only
+   gives ~1.5 MB of filesystem. LittleFS mounts the SPIFFS-type partition; do
+   not pick an esp_sr or FATFS scheme.
 5. **USB CDC On Boot** — enable it, so the console appears on the native USB
    port and the device can tell when a terminal opens the port. Confirmed via
    hardware test: without this, `Serial` produces no output on the native USB
    port at all.
+6. **USB Mode** — select **Hardware CDC and JTAG**. The P4's default (USB-OTG /
+   TinyUSB) routes `Serial` to a controller the USB-C port is not wired to, and
+   the console is silent.
 
 Logs are written to `/logs` as rotating files; nothing is pre-allocated, so
 first boot is not slow.
@@ -218,6 +226,23 @@ G44 is configured `INPUT_PULLUP`, so wire the contact between **G44 and GND**.
 - `config set button nc` — normally closed. Idle reads LOW, pressing opens the
   circuit. Use this if you want a cut wire to trigger a lockdown rather than go
   unnoticed.
+
+**Changing the switch type is itself a trigger risk.** Between swapping the
+switch and changing the mode, the wiring and the mode disagree, and that reads
+as a press: a real lockdown. The console refuses a `config set button` that
+would read as pressed with the switch as wired now, and refuses
+`test_lockdown_clear` while a "released" simulation is masking a pressed
+switch (`test_lockdown_clear force` overrides). The safe order:
+
+1. `test_lockdown_lift` — the lockdown now follows a simulated "released".
+2. Swap or rewire the switch.
+3. `config set button nc` (or `no`).
+4. `status` — check the button line shows the hardware **released**; pressing
+   the switch should log `hardware button PRESSED` and do nothing else.
+5. `test_lockdown_clear`.
+
+The simulation lives in RAM: a power cut during steps 2–4 ends it, so do this
+with the device on stable power.
 
 Debounce is 50 ms (`BUTTON_DEBOUNCE_MS`). The state at boot is not taken from
 a read at init, which has been seen to read LOW (pressed) after a USB or
@@ -283,10 +308,10 @@ sits somewhere physically accessible.
 | `clearlogs` | Deletes every retained log file |
 | `config get` | Every parameter: description, sample, current value, required-ness |
 | `config get <parameter>` | One parameter |
-| `config set <parameter> <value>` | Validates, stores, then prints the same block a `get` would |
+| `config set <parameter> <value>` | Validates, stores, then prints the same block a `get` would. `config set button` is refused if the switch as wired would read as pressed in the new mode (see Wiring the button) |
 | `test_lockdown_set` | Simulates the button being **pressed** |
 | `test_lockdown_lift` | Simulates the button being **released** |
-| `test_lockdown_clear` | Drops the simulation, follows G44 again |
+| `test_lockdown_clear [force]` | Drops the simulation, follows G44 again. Refused while a "released" simulation masks a pressed switch, unless `force` |
 
 `config set` with no parameter, or a parameter with no value, returns an error
 followed by the help dialog. Unknown parameters and unknown commands do the
@@ -318,7 +343,12 @@ only the two you specified wired up.
 
 ## What happens on a press
 
-1. **Doors.** The hub-bound door list is kept cached, refreshed every 10
+1. **Safety check.** `GET /access_policies` (filtered to `id`, `name`,
+   `schedule_id` and `resources`), and every ID in `lockdown_exempt_policy_ids`
+   must be among the results, with at least one listed. Otherwise **nothing is
+   changed** — no door locked, no policy cleared — since a typo there would
+   strip a policy meant to survive. The failure is logged and retried.
+2. **Doors.** The hub-bound door list is kept cached, refreshed every 10
    minutes (`DOOR_CACHE_REFRESH_MS`), so a press starts on doors at once
    instead of waiting 2–6 s for `GET /doors`. Each door is handled on a pool of
    up to 4 worker tasks (`UNIFI_DOOR_WORKERS`), doors that were unlocked when
@@ -335,27 +365,29 @@ only the two you specified wired up.
 
    Doors already locked are left alone: who can badge through them is now
    purely a matter of policy.
-2. **Policies**, as before. `GET /access_policies` is filtered to `id`, `name`,
-   `schedule_id` and `resources`; every ID in `lockdown_exempt_policy_ids` must
-   be among the results (otherwise no policy is cleared, since a typo there
-   would strip a policy meant to survive); the list is written to
-   `/policies.json` via a temp file and rename; then each non-exempt policy is
+3. **Policies.** The list fetched for the safety check is written to
+   `/policies.json` via a temp file and rename, then each non-exempt policy is
    `PUT` back with an empty `resource` array.
-3. **While the lockdown holds**, every door is re-read every 30 s
+4. **While the lockdown holds**, every door is re-read every 30 s
    (`LOCKDOWN_SUPERVISE_MS`). A door that has entered a new unlock window is
    locked again, and its reopen time moves to the end of that window. A
    `custom` or `keep_unlock` rule that a *person* sets during the lockdown, an
    admin letting responders in for instance, is left alone and logged once.
 
-A failure on one door stops neither the other doors nor the policies. The
+Past the safety check, a failure on one door stops neither the other doors
+nor the policies. The
 engage is retried with backoff (5 s, 10 s, 30 s, then 60 s) until everything
 holds, and `status` reports `PARTIAL` meanwhile. Lock calls take 6–7 s each on
 the live controller, so one at a time 21 doors took 96 s; four in parallel
 should take about a quarter of that if the controller handles them
 concurrently, and the open doors are always first.
 
-**On release**, the policies are restored from `/policies.json`, then each door
-in the door snapshot is put back, on the same worker pool:
+**On release**, the policies are restored from `/policies.json` and then
+**read back**: the snapshot is deleted only once every non-exempt policy's door
+bindings match it, since the controller has acknowledged a write with SUCCESS
+while storing nothing. A mismatch keeps the snapshot and the restore is
+retried. Then each door in the door snapshot is put back, on the same worker
+pool:
 
 - a rule set during the lockdown (`keep_lock`, `custom`, `keep_unlock`) stands;
 - a recorded `keep_unlock` is put back;

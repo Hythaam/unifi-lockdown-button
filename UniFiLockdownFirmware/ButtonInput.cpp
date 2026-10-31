@@ -19,10 +19,11 @@ bool g_initialised = false;
 // With INPUT_PULLUP the pin reads LOW when the contact is closed.
 // Normally-open button: idle open (HIGH), pressed closes (LOW).
 // Normally-closed button: idle closed (LOW), pressed opens (HIGH).
-bool levelMeansPressed(int level) {
-  bool normallyClosed = configGet(PARAM_BUTTON) == "nc";
-  return normallyClosed ? (level == HIGH) : (level == LOW);
+bool levelMeansPressedIn(const String &mode, int level) {
+  return mode == "nc" ? (level == HIGH) : (level == LOW);
 }
+
+bool levelMeansPressed(int level) { return levelMeansPressedIn(configGet(PARAM_BUTTON), level); }
 
 }  // namespace
 
@@ -80,6 +81,12 @@ bool buttonHardwareEngaged() { return g_debounced; }
 bool buttonStateKnown() { return g_overrideActive || g_known; }
 
 bool buttonOverrideActive() { return g_overrideActive; }
+
+bool buttonOverrideValue() { return g_overrideValue; }
+
+bool buttonReadsPressedIn(const String &mode) {
+  return levelMeansPressedIn(mode, digitalRead(PIN_BUTTON));
+}
 
 void buttonSetOverride(bool engaged) {
   bool changed = !g_overrideActive || g_overrideValue != engaged;

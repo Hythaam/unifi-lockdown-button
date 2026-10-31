@@ -24,6 +24,14 @@ bool buttonStateKnown();
 
 bool buttonOverrideActive();
 
+// The simulated value; meaningful only while buttonOverrideActive().
+bool buttonOverrideValue();
+
+// Whether G44, as wired right now, would read as pressed in contact mode
+// `mode` ("no" or "nc"). Used to refuse a mode change, or the end of a
+// simulation, that would start a real lockdown the moment it took effect.
+bool buttonReadsPressedIn(const String &mode);
+
 // test_lockdown_set / test_lockdown_lift.
 void buttonSetOverride(bool engaged);
 

@@ -746,23 +746,49 @@ bool exemptListUsable(JsonArrayConst policies, const String &csv, String &why) {
   return true;
 }
 
-bool clearPolicies(String &errors, uint32_t &cleared, uint32_t &skipped) {
+// A policy's door bindings as sorted "type:id" strings, so two binding lists
+// compare equal regardless of order.
+std::vector<String> bindingKeys(JsonArrayConst resources) {
+  std::vector<String> keys;
+  for (JsonObjectConst r : resources) {
+    keys.push_back(String(r["type"] | "") + ":" + (r["id"] | ""));
+  }
+  std::sort(keys.begin(), keys.end());
+  return keys;
+}
+
+// Fetches the policies and runs the exempt-list safety check on them.
+bool fetchCheckedPolicies(JsonDocument &fetched, String &errors) {
+  UnifiCallResult fetchResult = unifiFetchPolicies(fetched);
+  if (!fetchResult.ok) {
+    appendError(errors, String("could not fetch access policies: ") + fetchResult.message);
+    return false;
+  }
+  String why;
+  if (!exemptListUsable(fetched["data"].as<JsonArrayConst>(),
+                        configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS), why)) {
+    appendError(errors, why);
+    return false;
+  }
+  return true;
+}
+
+// `prefetched` is a policy list that already passed fetchCheckedPolicies.
+bool clearPolicies(String &errors, uint32_t &cleared, uint32_t &skipped,
+                   JsonDocument *prefetched) {
   String exemptIds = configGet(PARAM_LOCKDOWN_EXEMPT_POLICY_IDS);
 
   if (!policySnapshotExists()) {
-    JsonDocument fetched;
-    UnifiCallResult fetchResult = unifiFetchPolicies(fetched);
-    if (!fetchResult.ok) {
-      appendError(errors, String("could not fetch access policies: ") + fetchResult.message);
-      return false;
+    JsonDocument own;
+    JsonDocument *fetchedPtr = prefetched;
+    if (!fetchedPtr) {
+      if (!fetchCheckedPolicies(own, errors)) {
+        appendError(errors, "refusing to clear any policy");
+        return false;
+      }
+      fetchedPtr = &own;
     }
-
-    JsonArrayConst policies = fetched["data"].as<JsonArrayConst>();
-    String why;
-    if (!exemptListUsable(policies, exemptIds, why)) {
-      appendError(errors, why + "; refusing to clear any policy");
-      return false;
-    }
+    JsonDocument &fetched = *fetchedPtr;
     if (!writeSnapshot(fetched)) {
       appendError(errors, "could not persist the policy snapshot; refusing to clear any policy");
       return false;
@@ -828,19 +854,68 @@ bool restorePolicies(String &errors, uint32_t &restored) {
     restored++;
   }
 
+  // Read back before the snapshot goes: the controller has acknowledged a
+  // policy write with SUCCESS while storing no doors at all (2026-09). Kept
+  // snapshot = the restore is retried with backoff.
+  JsonDocument live;
+  UnifiCallResult readBack = unifiFetchPolicies(live);
+  if (!readBack.ok) {
+    appendError(errors, String("restored policies could not be read back (") + readBack.message +
+                            "); keeping the snapshot");
+    return false;
+  }
+  uint32_t mismatched = 0;
+  String firstMismatch;
+  for (JsonObjectConst policy : snapshot["policies"].as<JsonArrayConst>()) {
+    const char *id = policy["id"] | "";
+    if (idInList(exemptIds, id)) continue;
+    JsonArrayConst now;
+    bool found = false;
+    for (JsonObjectConst candidate : live["data"].as<JsonArrayConst>()) {
+      if (strcmp(candidate["id"] | "", id) == 0) {
+        now = candidate["resources"].as<JsonArrayConst>();
+        found = true;
+        break;
+      }
+    }
+    if (!found || bindingKeys(now) != bindingKeys(policy["resources"].as<JsonArrayConst>())) {
+      if (!mismatched) firstMismatch = policy["name"] | id;
+      mismatched++;
+    }
+  }
+  if (mismatched) {
+    appendError(errors, String(static_cast<unsigned long>(mismatched)) +
+                            " restored policies read back different from the snapshot, first: " +
+                            firstMismatch + "; keeping the snapshot");
+    return false;
+  }
+
   LittleFS.remove(SNAPSHOT_PATH);
   setPoliciesCleared(false);
+  LOGI(kTag, "restored policies read back identical to the snapshot");
   return true;
 }
 
 // ---------------------------------------------------------- transitions ----
 
-// Doors first: a door on an unlock schedule ignores badge policies, so until
-// it is locked the lockdown does nothing there. Then policies, so only the
-// exempt ones open the now-locked doors. A failure on either side does not
-// stop the other; the whole thing is retried with backoff until it holds.
+// The exempt-list safety check gates everything: if a configured exempt
+// policy is missing from the controller, nothing is changed at all. Then doors,
+// since a door on an unlock schedule ignores badge policies and until it is
+// locked the lockdown does nothing there. Then policies, so only the exempt
+// ones open the now-locked doors. Past the check, a failure on either side
+// does not stop the other; the whole thing is retried with backoff.
 bool engage() {
   String errors;
+  JsonDocument checked;
+  bool haveChecked = false;
+  if (!policySnapshotExists() && !g_policiesCleared) {
+    if (!fetchCheckedPolicies(checked, errors)) {
+      fail(errors + "; refusing to lock any door or clear any policy");
+      return false;
+    }
+    haveChecked = true;
+  }
+
   bool initial = !g_doorCaptureDone;
   if (!g_doorSnapExists) {
     // Created before the first call, so from here on a reboot knows doors may
@@ -856,7 +931,8 @@ bool engage() {
   uint32_t cleared = 0;
   uint32_t skipped = 0;
   bool alreadyCleared = g_policiesCleared;
-  bool policiesOk = alreadyCleared || clearPolicies(errors, cleared, skipped);
+  bool policiesOk =
+      alreadyCleared || clearPolicies(errors, cleared, skipped, haveChecked ? &checked : nullptr);
 
   if (!g_doorsSecured || !policiesOk) {
     fail(errors);

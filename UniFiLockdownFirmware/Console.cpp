@@ -93,8 +93,28 @@ void handleConfig(const String &args, Print &out) {
       consolePrintHelp(out);
       return;
     }
+    ParamId id = static_cast<ParamId>(configParamIndex(def));
+    if (id == PARAM_BUTTON) {
+      // A contact-mode change reinterprets the line at once. Swapping a
+      // normally-open switch for a normally-closed one (or the reverse) has a
+      // moment where the wiring and the mode disagree, and that reads as a
+      // press: a real lockdown. Refuse it unless a simulation holds the state.
+      String mode = value;
+      mode.trim();
+      mode.toLowerCase();
+      if ((mode == "no" || mode == "nc") && mode != configGet(PARAM_BUTTON) &&
+          !buttonOverrideActive() && buttonReadsPressedIn(mode)) {
+        out.printf("ERROR: refusing to set button %s: G%d as wired now would read PRESSED in "
+                   "that mode and start a real lockdown at once.\r\n",
+                   mode.c_str(), PIN_BUTTON);
+        out.println(F("       To change the switch or its mode safely: test_lockdown_lift, swap or"));
+        out.println(F("       rewire the switch, config set button <mode>, check that 'status' shows"));
+        out.println(F("       the hardware released, then test_lockdown_clear."));
+        return;
+      }
+    }
     String error;
-    if (!configSet(static_cast<ParamId>(configParamIndex(def)), value, error)) {
+    if (!configSet(id, value, error)) {
       out.printf("ERROR: could not set %s: %s\r\n\r\n", def->name, error.c_str());
       configRender(out, configParamIndex(def));
       return;
@@ -163,9 +183,23 @@ void dispatch(const String &line, Print &out) {
     out.println(F("    Use test_lockdown_clear to return to the real G44 input."));
   } else if (lower == "test_lockdown_lift") {
     buttonSetOverride(false);
-    out.println(F("OK: simulating button RELEASED. Policies will be restored on the next tick."));
+    out.println(F("OK: simulating button RELEASED. Any lockdown is lifted on the next tick."));
     out.println(F("    Use test_lockdown_clear to return to the real G44 input."));
   } else if (lower == "test_lockdown_clear") {
+    // Ending a "released" simulation while the real switch reads pressed would
+    // start a real lockdown - e.g. after a switch swap with the wrong mode set.
+    String arg = args;
+    arg.trim();
+    arg.toLowerCase();
+    if (buttonOverrideActive() && !buttonOverrideValue() && buttonHardwareEngaged() &&
+        arg != "force") {
+      out.printf("ERROR: G%d reads PRESSED (contact mode %s); clearing the simulation now would "
+                 "start a real lockdown.\r\n",
+                 PIN_BUTTON, configGet(PARAM_BUTTON).c_str());
+      out.println(F("       Check the switch and its contact mode, or run 'test_lockdown_clear force'"));
+      out.println(F("       if a lockdown is what you want."));
+      return;
+    }
     buttonClearOverride();
     out.printf("OK: simulation cleared. Following G%d, currently %s.\r\n", PIN_BUTTON,
                buttonHardwareEngaged() ? "pressed" : "released");
@@ -229,7 +263,9 @@ void consolePrintHelp(Print &out) {
   out.println(F("  config set <parameter> <value>  Set a parameter, then print it back."));
   out.println(F("  test_lockdown_set               Simulate the button being PRESSED."));
   out.println(F("  test_lockdown_lift              Simulate the button being RELEASED."));
-  out.println(F("  test_lockdown_clear             Drop the simulation and follow G44 again."));
+  out.println(F("  test_lockdown_clear [force]     Drop the simulation and follow G44 again. Refused"));
+  out.println(F("                                  while a 'released' simulation masks a pressed"));
+  out.println(F("                                  switch, unless 'force' is given."));
   out.println();
   out.println(F("PARAMETERS"));
   const ParamDef *params = configParams();
