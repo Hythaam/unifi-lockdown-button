@@ -88,9 +88,10 @@
 #define DOOR_CACHE_REFRESH_MS (10UL * 60UL * 1000UL)
 
 // Reopening a door whose unlock window is still running when a lockdown lifts.
-// The full remaining time is requested. The API reference gives no maximum for
-// a "custom" unlock; Home Assistant's integration documents 8 hours, which is
-// the fallback if the controller refuses a longer one. A recorded window end
+// The full remaining time is requested. The UniFi Access API reference gives no
+// maximum for a "custom" unlock; 8 hours, the fallback if the controller
+// refuses a longer one, is the limit third-party documentation for the same
+// API states (Home Assistant's UniFi Access integration - not used here). A recorded window end
 // more than UNIFI_REOPEN_MAX_MIN away is not trusted and the door stays locked.
 #define UNIFI_CUSTOM_UNLOCK_FALLBACK_MIN 480
 #define UNIFI_REOPEN_MAX_MIN (24 * 60)
