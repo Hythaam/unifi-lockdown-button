@@ -5,7 +5,7 @@
 #
 # Usage:
 #   ./scripts/build.sh compile
-#   ./scripts/build.sh upload <port>      e.g. /dev/cu.usbmodem2101
+#   ./scripts/build.sh upload <port>      compile + flash, e.g. /dev/cu.usbmodem2101
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -46,7 +46,9 @@ case "${1:-}" in
       arduino-cli board list >&2
       exit 1
     fi
-    arduino-cli upload -p "$PORT" --fqbn "$FQBN" "$SKETCH_DIR"
+    # Compile as part of the upload: a bare `arduino-cli upload` flashes
+    # whatever was compiled last, which on 2026-10-31 was a different branch.
+    arduino-cli compile --upload -p "$PORT" --fqbn "$FQBN" "$SKETCH_DIR"
     ;;
   *)
     echo "usage: $0 {compile|upload <port>}" >&2
