@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Read-only backup of UniFi Access policies. GET only — this script never
 # modifies the controller. The API token is taken from $UNIFI_TOKEN and is
-# never written to disk; only the policy JSON response is saved.
+# never written to disk or passed on a command line; only the policy JSON
+# response is saved.
 #
 # Usage: UNIFI_TOKEN=... ./scripts/backup-policies.sh [controller-ip]
 set -euo pipefail
@@ -14,9 +15,11 @@ if [ -z "${UNIFI_TOKEN:-}" ]; then
   exit 1
 fi
 
-# -k: the controller uses a self-signed cert (TLS verification off, per plan)
-curl -sSf -k \
-  -H "Authorization: Bearer ${UNIFI_TOKEN}" \
+# -k: the controller uses a self-signed cert (TLS verification off, per plan).
+# The auth header goes in on stdin (-H @-) from printf, a shell builtin, so the
+# token never appears in curl's argv where any local user could read it in ps.
+printf 'Authorization: Bearer %s\n' "${UNIFI_TOKEN}" | curl -sSf -k \
+  -H @- \
   -H "Accept: application/json" \
   "https://${HOST}:12445/api/v1/developer/access_policies" \
   -o "${OUT}"

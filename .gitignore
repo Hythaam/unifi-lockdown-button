@@ -1,0 +1,7 @@
+# Controller backups hold the building's real door and policy IDs; keep them
+# out of the repository.
+policy-backup-*.json
+door-backup-*.json
+
+# Never commit API tokens.
+*token*.txt
