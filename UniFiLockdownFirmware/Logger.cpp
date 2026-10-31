@@ -2,6 +2,7 @@
 
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <algorithm>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <stdarg.h>
@@ -157,6 +158,22 @@ void stampPrefix(char *out, size_t outLen, LogLevel level, const char *tag) {
   }
 }
 
+// While USB is plugged into a computer that is not reading the port, every
+// Serial write blocks for ~2 s before giving up (HWCDC: 20 x 100 ms). A line
+// is three writes, made while holding the log lock, so each log line stalled
+// the lockdown by ~6 s and serialized the door workers (2026-10-31 release
+// took 2 min 47 s). The echo therefore goes out only if the whole line fits
+// in the transmit buffer now; the flash log keeps every line regardless.
+void echoToSerial(const char *prefix, const char *body) {
+  char line[400];
+  int len = snprintf(line, sizeof(line), "%s%s\r\n", prefix, body);
+  if (len <= 0) return;
+  size_t n = std::min(static_cast<size_t>(len), sizeof(line) - 1);
+  if (static_cast<size_t>(Serial.availableForWrite()) >= n) {
+    Serial.write(reinterpret_cast<const uint8_t *>(line), n);
+  }
+}
+
 }  // namespace
 
 void logBegin() {
@@ -207,8 +224,7 @@ void logPrintf(LogLevel level, const char *tag, const char *fmt, ...) {
   vsnprintf(body, sizeof(body), fmt, args);
   va_end(args);
 
-  Serial.print(prefix);
-  Serial.println(body);
+  echoToSerial(prefix, body);
 
   if (!g_ready) return;
 
@@ -277,7 +293,14 @@ void logDumpTo(Print &out) {
     File f = LittleFS.open(path, "r");
     if (!f) continue;
     size_t got;
-    while ((got = f.read(buf, sizeof(buf))) > 0) out.write(buf, got);
+    while ((got = f.read(buf, sizeof(buf))) > 0) {
+      // A short write means the reader went away (see echoToSerial). Stop
+      // rather than block ~2 s per chunk with the log lock held.
+      if (out.write(buf, got) != got) {
+        f.close();
+        return;
+      }
+    }
     f.close();
   }
   out.flush();

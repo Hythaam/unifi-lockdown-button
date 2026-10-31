@@ -26,6 +26,7 @@ bool g_configStateKnown = false;
 }  // namespace
 
 void setup() {
+  Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);  // must precede begin()
   Serial.begin(SERIAL_BAUD);
 
   // LittleFS holds both the log files and the policy snapshot; format on first

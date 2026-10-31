@@ -123,3 +123,6 @@
 
 #define BUTTON_DEBOUNCE_MS 50
 #define SERIAL_BAUD 115200
+// USB serial transmit buffer. The core's default is 256 bytes, less than two
+// log lines; this lets a burst of lines from the door workers reach a reader.
+#define SERIAL_TX_BUFFER_BYTES 4096
