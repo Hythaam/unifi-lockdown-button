@@ -82,6 +82,9 @@
 // 365 KB to 11 KB and some handshakes failed; five held. 80 KB per session
 // gives four workers on that heap.
 #define UNIFI_TLS_HEAP_BYTES (80UL * 1024UL)
+// Per worker, always from internal RAM: its stack, socket buffers and the
+// small allocations below the PSRAM malloc threshold.
+#define UNIFI_WORKER_INTERNAL_BYTES (32UL * 1024UL)
 
 // While a lockdown holds, every door is re-checked this often so an unlock
 // schedule window that opens mid-lockdown is ended again.

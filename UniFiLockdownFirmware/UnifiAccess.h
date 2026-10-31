@@ -80,3 +80,11 @@ UnifiCallResult unifiSetDoorLockRule(const char *doorId, const char *ruleType,
 
 // Base URL in use, for the status/help output. Contains no credentials.
 String unifiBaseUrl();
+
+// Call once at boot, before any request. With PSRAM present, mbedTLS is
+// pointed at it: the Arduino core builds mbedTLS to allocate from internal RAM
+// only, where a TLS session takes ~60 KB and five or six at once exhaust it.
+void unifiBegin();
+
+// True once unifiBegin() has moved TLS allocations to PSRAM.
+bool unifiTlsInPsram();

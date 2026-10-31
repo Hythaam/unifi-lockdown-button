@@ -32,4 +32,8 @@ String lockdownLastError();
 
 // "N held locked by the lockdown, ..." while a door snapshot exists, else empty.
 String lockdownDoorSummary();
+
+// Read-only: reads every hub-bound door's relay and lock rule on the worker
+// pool and prints them with per-door and total timings. Changes nothing.
+void lockdownPrintDoors(Print &out);
 uint32_t lockdownFailedAttempts();

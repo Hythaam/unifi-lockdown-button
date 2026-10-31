@@ -352,9 +352,14 @@ only the two you specified wired up.
    safety check is written to `/policies.json` (temp file and rename), then
    every door and every non-exempt policy is handled on one pool of up to 8
    worker tasks (`UNIFI_DOOR_WORKERS`). Each in-flight call holds a TLS
-   session of ~60 KB, so without PSRAM free heap allows four
-   (`UNIFI_TLS_HEAP_BYTES`); each failed attempt of a transition halves the
-   pool again, and a call that could not connect is retried twice. Doors
+   session of ~60 KB. The Arduino core builds mbedTLS to allocate from
+   internal RAM only, where six sessions at once ran it out (2026-10-31), so
+   at boot the firmware points mbedTLS at the board's 32 MB PSRAM
+   (`unifiBegin`; the build sets `PSRAM=enabled`). Without PSRAM the pool
+   falls back to four workers (`UNIFI_TLS_HEAP_BYTES`). Each failed attempt
+   of a transition halves the pool again, and a call that could not connect
+   is retried twice. The console's read-only `doors` command reads every
+   door in parallel and prints the timings. Doors
    that were unlocked when the door list was last fetched go first, then the
    policies, then the remaining doors. Both sides only take access away, so
    running them together is safe and the press takes as long as the slower

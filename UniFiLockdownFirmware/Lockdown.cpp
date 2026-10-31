@@ -346,8 +346,12 @@ void poolWorker(void *arg) {
 // Returns false if jobs were skipped that way.
 bool runDoorJobs(size_t count, DoorJobFn fn, void *ctx, bool (*keepGoing)() = nullptr) {
   if (count == 0) return true;
-  size_t freeHeap = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
-  size_t byHeap = std::max<size_t>(1, freeHeap / UNIFI_TLS_HEAP_BYTES);
+  // A worker needs its TLS session (PSRAM when unifiTlsInPsram) plus its stack
+  // and socket buffers, which are always internal.
+  size_t internalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  size_t tlsFree = unifiTlsInPsram() ? heap_caps_get_free_size(MALLOC_CAP_SPIRAM) : internalFree;
+  size_t byHeap = std::max<size_t>(
+      1, std::min<size_t>(tlsFree / UNIFI_TLS_HEAP_BYTES, internalFree / UNIFI_WORKER_INTERNAL_BYTES));
   // Each failed attempt of a transition halves the pool, so a retry still gets
   // through if parallel connections are what failed (2026-10-31: every
   // parallel call failed with HTTP -1 while single calls worked).
@@ -372,9 +376,10 @@ bool runDoorJobs(size_t count, DoorJobFn fn, void *ctx, bool (*keepGoing)() = nu
   static bool reportedHeapLimit = false;
   if (started < workers || (byHeap < UNIFI_DOOR_WORKERS && !reportedHeapLimit)) {
     reportedHeapLimit = reportedHeapLimit || started == workers;
-    LOGW(kTag, "door jobs on %u of %u workers (free heap %u bytes, largest block %u)", started,
-         static_cast<unsigned>(UNIFI_DOOR_WORKERS), freeHeap,
-         heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+    LOGW(kTag, "door jobs on %u of %u workers (internal RAM free %u, largest block %u; TLS in "
+               "%s)", started, static_cast<unsigned>(UNIFI_DOOR_WORKERS), internalFree,
+         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+         unifiTlsInPsram() ? "PSRAM" : "internal RAM");
   }
   if (started == 0) drainPool(pool);
   for (size_t w = 0; w < started;) {
@@ -1333,10 +1338,10 @@ void lockdownTick() {
 
   if (g_attempts && millis() < g_nextAttemptMs) return;
 
-  LOGI(kTag, "applying %s (free heap %u bytes, largest block %u, lowest since boot %u)",
-       desired ? "LOCKDOWN" : "RESTORE", heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
-       heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT),
-       heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT));
+  LOGI(kTag, "applying %s (internal RAM free %u, largest block %u, lowest since boot %u)",
+       desired ? "LOCKDOWN" : "RESTORE", heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+       heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+       heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
   bool ok = desired ? engage() : restore();
   if (ok) {
     g_attempts = 0;
@@ -1365,6 +1370,66 @@ const char *lockdownStateName() {
     case LOCKDOWN_WAITING: return "WAITING (config or link missing)";
     default: return "NORMAL";
   }
+}
+
+namespace {
+
+struct ReadPass {
+  std::vector<CachedDoor> doors;
+  std::vector<UnifiLockRule> rules;
+  std::vector<String> relay;  // "lock", "unlock", or the error
+  std::vector<String> error;
+  std::vector<uint32_t> ms;
+};
+
+void readDoorJob(size_t index, void *arg) {
+  ReadPass &pass = *static_cast<ReadPass *>(arg);
+  const char *id = pass.doors[index].id.c_str();
+  uint32_t started = millis();
+  UnifiCallResult r = unifiGetDoorLockRule(id, pass.rules[index]);
+  if (!r.ok) pass.error[index] = r.message;
+  bool unlocked = false;
+  UnifiCallResult relay = unifiGetDoorRelayUnlocked(id, unlocked);
+  pass.relay[index] = relay.ok ? (unlocked ? "unlock" : "lock") : "?";
+  if (!relay.ok && pass.error[index].isEmpty()) pass.error[index] = relay.message;
+  pass.ms[index] = millis() - started;
+}
+
+}  // namespace
+
+void lockdownPrintDoors(Print &out) {
+  String why;
+  if (!g_doorCacheValid && !refreshDoorCache(why)) {
+    out.printf("ERROR: %s\r\n", why.c_str());
+    return;
+  }
+  ReadPass pass;
+  pass.doors = g_doorCache;
+  size_t n = pass.doors.size();
+  pass.rules.resize(n);
+  pass.relay.resize(n);
+  pass.error.resize(n);
+  pass.ms.resize(n);
+  uint32_t started = millis();
+  runDoorJobs(n, readDoorJob, &pass);
+  uint32_t took = millis() - started;
+
+  uint32_t now = 0;
+  clockIsSet(now);
+  for (size_t i = 0; i < n; i++) {
+    const UnifiLockRule &rule = pass.rules[i];
+    String until;
+    if (rule.endedTime && rule.endedTime > now && rule.endedTime - now < 7UL * 86400UL) {
+      until = String("for ") + (rule.endedTime - now) / 60 + " min";
+    }
+    out.printf("  %-28s relay=%-6s rule=%-11s %-12s %5lu ms %s\r\n", pass.doors[i].name.c_str(),
+               pass.relay[i].c_str(), rule.type.length() ? rule.type.c_str() : "-",
+               until.c_str(), static_cast<unsigned long>(pass.ms[i]),
+               pass.error[i].c_str());
+  }
+  out.printf("%u doors read in %lu ms; internal RAM lowest since boot %u\r\n", n,
+             static_cast<unsigned long>(took),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
 }
 
 String lockdownDoorSummary() {

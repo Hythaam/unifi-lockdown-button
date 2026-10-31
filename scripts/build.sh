@@ -31,7 +31,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                     app at ~46%, filesystem still comfortably above the
 #                     ~1.22MB the retained log measures. First boot after
 #                     switching schemes reformats LittleFS, wiping old logs.
-FQBN="esp32:esp32:esp32p4:CDCOnBoot=cdc,USBMode=hwcdc,PartitionScheme=no_ota"
+FQBN="esp32:esp32:esp32p4:CDCOnBoot=cdc,USBMode=hwcdc,PartitionScheme=no_ota,PSRAM=enabled"
 SKETCH_DIR="UniFiLockdownFirmware"
 
 case "${1:-}" in

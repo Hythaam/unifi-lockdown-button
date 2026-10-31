@@ -2,6 +2,8 @@
 
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
 #include <esp_random.h>
 
 #include "Config.h"
@@ -11,6 +13,13 @@
 namespace {
 
 constexpr const char *kTag = "unifi";
+bool g_tlsInPsram = false;
+
+// PSRAM first, internal RAM if PSRAM is full. heap_caps_free releases either.
+void *tlsCalloc(size_t count, size_t size) {
+  void *p = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
 
 // Builds the response filter once per call. Anything not listed here is
 // discarded while parsing, which keeps a controller with many policies from
@@ -52,6 +61,22 @@ String httpHint(int code) {
 }
 
 }  // namespace
+
+void unifiBegin() {
+  if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
+    LOGW(kTag, "no PSRAM; TLS sessions use internal RAM, which limits parallel calls");
+    return;
+  }
+  g_tlsInPsram = mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free) == 0;
+  if (g_tlsInPsram) {
+    LOGI(kTag, "TLS sessions allocate from PSRAM (%u bytes)",
+         heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+  } else {
+    LOGW(kTag, "could not point mbedTLS at PSRAM; TLS sessions use internal RAM");
+  }
+}
+
+bool unifiTlsInPsram() { return g_tlsInPsram; }
 
 String unifiBaseUrl() {
   String host = configControllerHost();

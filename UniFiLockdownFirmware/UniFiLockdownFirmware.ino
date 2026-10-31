@@ -17,6 +17,7 @@
 #include "Logger.h"
 #include "Net.h"
 #include "StatusLed.h"
+#include "UnifiAccess.h"
 #include "hw_config.h"
 
 namespace {
@@ -45,6 +46,7 @@ void setup() {
   ledBegin();
   buttonBegin();
   consoleBegin();
+  unifiBegin();
   lockdownBegin();
   netBegin();
 

@@ -179,6 +179,13 @@ void dispatch(const String &line, Print &out) {
                                       : "[cleared during lockdown]");
     }
     out.println(F("Set exemptions with: config set lockdown_exempt_policy_ids <id>,<id>,..."));
+  } else if (lower == "doors") {
+    if (!configIsComplete() || !netIsUp()) {
+      out.println(F("ERROR: configuration incomplete or ethernet down"));
+      return;
+    }
+    out.println(F("Reading every hub-bound door (read-only)..."));
+    lockdownPrintDoors(out);
   } else if (lower == "test_lockdown_set") {
     buttonSetOverride(true);
     out.println(F("OK: simulating button PRESSED. Lockdown will engage on the next tick."));
@@ -241,10 +248,14 @@ void consolePrintStatus(Print &out) {
                                       : "unconfigured pattern (0.25/0.25/0.25/1.0)");
   out.printf("log      : %u of %lu bytes used\r\n", logUsedBytes(),
              static_cast<unsigned long>(LOG_CAPACITY_BYTES));
-  out.printf("memory   : %u bytes free, largest block %u, lowest since boot %u\r\n",
-             heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
-             heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT),
-             heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT));
+  out.printf("memory   : internal %u bytes free, largest block %u, lowest since boot %u\r\n",
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+  out.printf("psram    : %u bytes total, %u free (TLS %s)\r\n",
+             heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             unifiTlsInPsram() ? "here" : "in internal RAM");
 }
 
 void consolePrintHelp(Print &out) {
@@ -259,6 +270,7 @@ void consolePrintHelp(Print &out) {
   out.println(F("  help                            Show this message plus current device status."));
   out.println(F("  status                          Show current device status only."));
   out.println(F("  policies                        List controller access policies: id, name, door bindings, exempt flag."));
+  out.println(F("  doors                           Read every door's relay and lock rule in parallel, with timings (read-only)."));
   out.println(F("  getlogs                         Stream the persistent log, oldest line first."));
   out.println(F("                                  Rotating files under /logs, 1 MiB total;"));
   out.println(F("                                  the oldest file rolls off."));
